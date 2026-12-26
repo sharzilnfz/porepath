@@ -6,6 +6,7 @@ __pycache__/
 .DS_Store
 pore-kernel
 metal/pore-metal
+metal/libpore_metal.dylib
 viewer/node_modules/
 data/
 out/
