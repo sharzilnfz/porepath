@@ -1,0 +1,8 @@
+[project]
+name = "porepath"
+version = "0.1.0"
+requires-python = ">=3.12,<3.14"
+dependencies = ["numpy>=2.1", "connected-components-3d>=4", "lz4>=4.3", "psutil>=6"]
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.9", "playwright>=1.51"]

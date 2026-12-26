@@ -1,0 +1,73 @@
+"""End-to-end parity against two independent flood fills."""
+
+import numpy as np
+import pytest
+from porepath import run, ROOT
+
+
+def oracle(mask):
+    def reach(face):
+        cells = {(face, int(y), int(x)) for y, x in zip(*np.nonzero(mask[face]))}
+        todo = list(cells)
+        while todo:
+            p = todo.pop()
+            for i in range(3):
+                for step in (-1, 1):
+                    q = p[:i] + (p[i] + step,) + p[i + 1 :]
+                    if 0 <= q[i] < mask.shape[i] and mask[q] and q not in cells:
+                        cells.add(q)
+                        todo.append(q)
+        return cells
+
+    out = mask.copy()
+    for cell in reach(0) & reach(len(mask) - 1):
+        out[cell] = 2
+    return out
+
+
+def cases():
+    yield np.zeros((5, 7, 9), np.uint8)
+    yield np.ones((3, 3, 3), np.uint8)
+    yield np.ones((1, 1, 1), np.uint8)
+    yield np.eye(11, dtype=np.uint8)[None]
+    yield np.indices((6, 8, 8)).sum(axis=0).astype(np.uint8) % 2
+    a = np.zeros((8, 5, 11), np.uint8)
+    # One path has to cross the z=3 interface three times.
+    a[:5, 0, 0] = a[4, 0, :5] = a[1:5, 0, 4] = a[1, 0, 4:9] = a[1:, 0, 8] = 1
+    a[3, 0:3, 8] = 1  # side branch
+    a[:, 4, 10] = 1  # independent second spanning region
+    a[2, 2, 3] = 1
+    yield a
+    rng = np.random.default_rng(449)
+    for shape in [(1, 6, 11), (7, 1, 1), (8, 1, 7), (9, 6, 11), (17, 21, 20)]:
+        for p in [0.13, 0.35, 0.76]:
+            yield (rng.random(shape) < p).astype(np.uint8)
+
+
+@pytest.mark.parametrize(
+    "method", ["reference", "compressed", "selective", "all-runs", "metal"]
+)
+def test_parity(method, tmp_path):
+    if method == "metal" and not (ROOT / "metal/pore-metal").is_file():
+        pytest.skip("build optional Metal backend first")
+    file = tmp_path / "input.raw"
+    for i, mask in enumerate(cases()):
+        mask.tofile(file)
+        expected = oracle(mask)
+        for depth in [1, 3, 64] if method not in ["reference", "metal"] else [3]:
+            result = run(file, mask.shape, tmp_path, method, workers=3, depth=depth)
+            actual = np.fromfile(tmp_path / "volume.bin", np.uint8).reshape(mask.shape)
+            np.testing.assert_array_equal(
+                actual, expected, err_msg=f"case {i}, {depth=}"
+            )
+            assert result["spanning"] == np.count_nonzero(expected == 2)
+            assert result["foreground"] == mask.sum()
+
+
+def test_errors(tmp_path):
+    file = tmp_path / "input.raw"
+    file.write_bytes(bytes([0, 2]))
+    for shape in [(1, 1, 2), (2, 2, 2), (1, 0, 2)]:
+        with pytest.raises(ValueError):
+            run(file, shape, tmp_path)
+    assert not (tmp_path / "result.json").exists()
