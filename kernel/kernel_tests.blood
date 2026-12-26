@@ -1,0 +1,743 @@
+namespace kernel
+
+priv fn read_u32_le(b: [u8], at: u64) -> u32 {
+    let b0 = b[at].to_u32()
+    let b1 = b[at + 1].to_u32()
+    let b2 = b[at + 2].to_u32()
+    let b3 = b[at + 3].to_u32()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+test "all zero slab produces zero components and zero runs" {
+    let slab: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 0]
+    let .Ok(res) = try label_slab(slab, 2, 2) else {
+        assert false
+        return
+    }
+    assert res.num_components == 0
+    assert res.run_flat_start.len() == 0
+    let out = encode_result(res)
+    assert out.len() == 8
+    assert read_u32_le(out, 0) == 0
+    assert read_u32_le(out, 4) == 0
+}
+
+test "all one slab produces single component across all planes" {
+    let slab = Vec.filled<u8>(24, 1)
+    let .Ok(res) = try label_slab(slab, 4, 3) else {
+        assert false
+        return
+    }
+    assert res.num_components == 1
+    assert res.run_flat_start.len() == 6
+    for i in 0..6 {
+        assert res.run_flat_start[i] == (i * 4).to_u32()
+        assert res.run_len[i] == 4
+        assert res.run_comp[i] == 1
+    }
+}
+
+test "single voxel foreground and background" {
+    let fg: Vec<u8> = [1]
+    let .Ok(res_fg) = try label_slab(fg, 1, 1) else {
+        assert false
+        return
+    }
+    assert res_fg.num_components == 1
+    assert res_fg.run_flat_start.len() == 1
+    assert res_fg.run_flat_start[0] == 0
+    assert res_fg.run_len[0] == 1
+    assert res_fg.run_comp[0] == 1
+
+    let bg: Vec<u8> = [0]
+    let .Ok(res_bg) = try label_slab(bg, 1, 1) else {
+        assert false
+        return
+    }
+    assert res_bg.num_components == 0
+    assert res_bg.run_flat_start.len() == 0
+}
+
+test "6-neighbor does not connect diagonals in xy xz yz or 3d checkerboard" {
+    // 2x2x2 checkerboard: (z+y+x)%2 == 1 -> 4 isolated voxels
+    let checker: Vec<u8> = [
+        // z=0: y=0 [0,1], y=1 [1,0]
+        0, 1,
+        1, 0,
+        // z=1: y=0 [1,0], y=1 [0,1]
+        1, 0,
+        0, 1,
+    ]
+    let .Ok(res) = try label_slab(checker, 2, 2) else {
+        assert false
+        return
+    }
+    assert res.num_components == 4
+    assert res.run_flat_start.len() == 4
+    assert res.run_flat_start[0] == 1
+    assert res.run_flat_start[1] == 2
+    assert res.run_flat_start[2] == 4
+    assert res.run_flat_start[3] == 7
+    assert res.run_comp[0] == 1
+    assert res.run_comp[1] == 2
+    assert res.run_comp[2] == 3
+    assert res.run_comp[3] == 4
+}
+
+test "u-shape merges in y and z and produces dense 1-based ids without gaps" {
+    let slab: Vec<u8> = [
+        // z=0, y=0: runs 0(flat 0), 1(flat 2), 2(flat 4)
+        1, 0, 1, 0, 1,
+        // z=0, y=1: [1, 0, 0, 0, 1] -> runs 3(flat 5), 4(flat 9)
+        1, 0, 0, 0, 1,
+        // z=1, y=0: [0, 0, 0, 0, 0]
+        0, 0, 0, 0, 0,
+        // z=1, y=1: [1, 1, 1, 1, 1] -> run 5(flat 15, len 5) bridges run 3 and run 4
+        1, 1, 1, 1, 1,
+    ]
+    let .Ok(res) = try label_slab(slab, 5, 2) else {
+        assert false
+        return
+    }
+    assert res.num_components == 2
+    assert res.run_flat_start.len() == 6
+    assert res.run_flat_start[0] == 0
+    assert res.run_len[0] == 1
+    assert res.run_comp[0] == 1
+    assert res.run_flat_start[1] == 2
+    assert res.run_len[1] == 1
+    assert res.run_comp[1] == 2
+    assert res.run_flat_start[2] == 4
+    assert res.run_len[2] == 1
+    assert res.run_comp[2] == 1
+    assert res.run_flat_start[3] == 5
+    assert res.run_comp[3] == 1
+    assert res.run_flat_start[4] == 9
+    assert res.run_comp[4] == 1
+    assert res.run_flat_start[5] == 15
+    assert res.run_len[5] == 5
+    assert res.run_comp[5] == 1
+
+    let out = encode_result(res)
+    assert out.len() == 8 + 6 * 12
+    assert read_u32_le(out, 0) == 2
+    assert read_u32_le(out, 4) == 6
+    assert read_u32_le(out, 68) == 15
+    assert read_u32_le(out, 72) == 5
+    assert read_u32_le(out, 76) == 1
+}
+
+test "multiple overlaps on a single long run" {
+    let slab: Vec<u8> = [
+        1, 0, 1, 0, 1, 0, 1,
+        1, 1, 1, 1, 1, 1, 1,
+    ]
+    let .Ok(res) = try label_slab(slab, 7, 2) else {
+        assert false
+        return
+    }
+    assert res.num_components == 1
+    assert res.run_flat_start.len() == 5
+    for i in 0..5 {
+        assert res.run_comp[i] == 1
+    }
+}
+
+test "arg and input size validation rejects invalid inputs" {
+    let empty_args: Vec<str> = []
+    assert (try parse_args(empty_args)).is_err()
+
+    let one_arg: Vec<str> = ["4"]
+    assert (try parse_args(one_arg)).is_err()
+
+    let four_args: Vec<str> = ["4", "4", "16", "1"]
+    assert (try parse_args(four_args)).is_err()
+
+    let zero_x: Vec<str> = ["0", "4"]
+    assert (try parse_args(zero_x)).is_err()
+
+    let zero_y: Vec<str> = ["4", "0"]
+    assert (try parse_args(zero_y)).is_err()
+
+    let neg_x: Vec<str> = ["-4", "4"]
+    assert (try parse_args(neg_x)).is_err()
+
+    let bad_num: Vec<str> = ["abc", "4"]
+    assert (try parse_args(bad_num)).is_err()
+
+    let overflow_xy: Vec<str> = ["65536", "65536"]
+    assert (try parse_args(overflow_xy)).is_err()
+
+    let bad_exact_zero: Vec<str> = ["4", "3", "0"]
+    assert (try parse_args(bad_exact_zero)).is_err()
+
+    let bad_exact_nonmult: Vec<str> = ["4", "3", "10"]
+    assert (try parse_args(bad_exact_nonmult)).is_err()
+
+    let bad_exact_text: Vec<str> = ["4", "3", "xyz"]
+    assert (try parse_args(bad_exact_text)).is_err()
+
+    let ok_args: Vec<str> = ["4", "3"]
+    let .Ok(cfg2) = try parse_args(ok_args) else {
+        assert false
+        return
+    }
+    assert cfg2.x_dim == 4
+    assert cfg2.y_dim == 3
+    assert cfg2.exact_bytes.is_none()
+
+    let ok_args3: Vec<str> = ["4", "3", "24"]
+    let .Ok(cfg3) = try parse_args(ok_args3) else {
+        assert false
+        return
+    }
+    assert cfg3.x_dim == 4
+    assert cfg3.y_dim == 3
+    assert cfg3.exact_bytes == .Some(24)
+
+    let empty_slab: Vec<u8> = []
+    assert (try label_slab(empty_slab, 2, 2)).is_err()
+
+    let bad_len: Vec<u8> = [1, 0, 1]
+    assert (try label_slab(bad_len, 2, 2)).is_err()
+}
+
+test "nonbinary bytes in slab are rejected" {
+    let bad_start: Vec<u8> = [2, 0, 0, 0]
+    assert (try label_slab(bad_start, 2, 2)).is_err()
+
+    let bad_in_run: Vec<u8> = [1, 255, 1, 0]
+    assert (try label_slab(bad_in_run, 2, 2)).is_err()
+
+    let bad_end: Vec<u8> = [0, 1, 0, 3]
+    assert (try label_slab(bad_end, 2, 2)).is_err()
+}
+
+test "read_exact_bytes accepts trailing bytes and rejects short input" {
+    provide { std.sys.Stdio.Capture } {
+        let payload: Vec<u8> = [1, 0, 1, 1, 255, 99]
+        std.sys.Stdio.Capture.feed(payload)
+        let .Ok(got) = try read_exact_bytes(4) else {
+            assert false
+            return
+        }
+        assert got.len() == 4
+        assert got.byte(0) == 1
+        assert got.byte(1) == 0
+        assert got.byte(2) == 1
+        assert got.byte(3) == 1
+        assert std.sys.Stdio.Capture.stdin_left() == 2
+
+        // Remaining 2 bytes is shorter than 4 -> must fail
+        assert (try read_exact_bytes(4)).is_err()
+    }
+}
+
+priv fn assert_runs_match_row(row: [u8], res: LabelResult) {
+    let n = row.len
+    let exp_starts = Vec.new<u32>()
+    let exp_lens = Vec.new<u32>()
+    let i: u64 = 0
+    while i < n {
+        if row[i] == 1 {
+            let s = i
+            while i < n && row[i] == 1 {
+                i += 1
+            }
+            exp_starts.push(s.to_u32())
+            exp_lens.push((i - s).to_u32())
+        } else {
+            i += 1
+        }
+    }
+    assert res.run_flat_start.len() == exp_starts.len()
+    assert res.num_components == exp_starts.len().to_u32()
+    for k in 0..exp_starts.len() {
+        assert res.run_flat_start[k] == exp_starts[k]
+        assert res.run_len[k] == exp_lens[k]
+        assert res.run_comp[k] == (k + 1).to_u32()
+    }
+}
+
+test "simd scanner handles non-aligned lengths and boundary-spanning runs" {
+    let lengths: Vec<u64> = [1, 7, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 97]
+    for x_len in lengths {
+        // Pattern 1: all zeros
+        let z_row = Vec.filled<u8>(x_len, 0)
+        let .Ok(rz) = try label_slab(z_row, x_len, 1) else {
+            assert false
+            return
+        }
+        assert_runs_match_row(z_row, rz)
+
+        // Pattern 2: all ones
+        let o_row = Vec.filled<u8>(x_len, 1)
+        let .Ok(ro) = try label_slab(o_row, x_len, 1) else {
+            assert false
+            return
+        }
+        assert_runs_match_row(o_row, ro)
+
+        // Pattern 3: alternating 1, 0, 1, 0...
+        let alt = Vec.filled<u8>(x_len, 0)
+        for i in 0..x_len {
+            alt[i] = if i % 2 == 0 { 1 } else { 0 }
+        }
+        let .Ok(ra) = try label_slab(alt, x_len, 1) else {
+            assert false
+            return
+        }
+        assert_runs_match_row(alt, ra)
+
+        // Pattern 4: runs crossing 16B and 32B boundaries with all-zero 32B gaps
+        let mix = Vec.filled<u8>(x_len, 0)
+        for i in 0..x_len {
+            if (i >= 14 && i <= 18) || (i >= 29 && i <= 34) || i == x_len - 1 {
+                mix[i] = 1
+            }
+        }
+        let .Ok(rm) = try label_slab(mix, x_len, 1) else {
+            assert false
+            return
+        }
+        assert_runs_match_row(mix, rm)
+    }
+
+    // Explicit all-zero 32B chunk sandwiched between two runs
+    let gap = Vec.filled<u8>(70, 0)
+    for i in 0..5 {
+        gap[i] = 1
+    }
+    for i in 64..70 {
+        gap[i] = 1
+    }
+    let .Ok(rg) = try label_slab(gap, 70, 1) else {
+        assert false
+        return
+    }
+    assert_runs_match_row(gap, rg)
+}
+
+priv fn assert_bad_voxel(res: std.Result<LabelResult, KernelError>) {
+    match res {
+        std.Result.Err { error } => assert error == KernelError.BadVoxel
+        std.Result.Ok { .. } => assert false
+    }
+}
+
+test "simd scanner rejects non-binary bytes at every lane position" {
+    let bad_vals: Vec<u8> = [2, 16, 128, 255]
+    for bv in bad_vals {
+        for pos in 0..65 {
+            // Surrounded by zeros
+            let z_row = Vec.filled<u8>(65, 0)
+            z_row[pos] = bv
+            assert_bad_voxel(try label_slab(z_row, 65, 1))
+
+            // Surrounded by ones
+            let o_row = Vec.filled<u8>(65, 1)
+            o_row[pos] = bv
+            assert_bad_voxel(try label_slab(o_row, 65, 1))
+        }
+    }
+
+    // 32 consecutive bytes of 16u8: sum of 16 lanes wraps to 0 mod 256,
+    // must STILL be rejected by max_v bitwise OR check!
+    let wrap_row = Vec.filled<u8>(32, 16)
+    assert_bad_voxel(try label_slab(wrap_row, 32, 1))
+}
+
+test "6-connectivity holds across 16B and 32B SIMD chunk boundaries" {
+    // 2 x 2 x 37 slab: diagonal contacts at x=15/16 and x=31/32 must stay distinct,
+    // while face-adjacent bridges merge.
+    let x_dim: u64 = 37
+    let y_dim: u64 = 2
+    let z_dim: u64 = 2
+    let slab = Vec.filled<u8>(z_dim * y_dim * x_dim, 0)
+    // Diagonal in xy at x=15 (y=0) and x=16 (y=1) on z=0 -> 2 distinct components
+    slab[15] = 1
+    slab[x_dim + 16] = 1
+    // Diagonal in xz at x=31 (z=0, y=0) and x=32 (z=1, y=0) -> 2 distinct components
+    slab[31] = 1
+    slab[y_dim * x_dim + 32] = 1
+    // Face-adjacent bridge in z at x=0 (z=0, y=0) and (z=1, y=0) -> 1 merged component
+    slab[0] = 1
+    slab[y_dim * x_dim + 0] = 1
+
+    let .Ok(res) = try label_slab(slab, x_dim, y_dim) else {
+        assert false
+        return
+    }
+    assert res.num_components == 5
+}
+
+test "parse_solve_args validates dimensions, paths, workers cap, and methods" {
+    let ok_sel: Vec<str> = ["solve", "in.raw", "4", "5", "6", "out.bin", "2", "32", "selective"]
+    let .Ok(c1) = try parse_solve_args(ok_sel) else {
+        assert false
+        return
+    }
+    assert c1.z_dim == 4 && c1.y_dim == 5 && c1.x_dim == 6 && c1.workers == 2 && c1.depth == 32
+    assert c1.method == SolveMethod.Selective
+
+    let ok_adp: Vec<str> = ["solve", "in.raw", "4", "5", "6", "out.bin", "2", "32", "adaptive"]
+    let .Ok(c2) = try parse_solve_args(ok_adp) else {
+        assert false
+        return
+    }
+    assert c2.method == SolveMethod.Adaptive
+
+    let ok_rec: Vec<str> = ["solve", "in.raw", "4", "5", "6", "out.bin", "2", "32", "recompute"]
+    let .Ok(c3) = try parse_solve_args(ok_rec) else {
+        assert false
+        return
+    }
+    assert c3.method == SolveMethod.Recompute
+
+    let ok_all: Vec<str> = ["solve", "in.raw", "4", "5", "6", "out.bin", "2", "32", "all-runs"]
+    let .Ok(c4) = try parse_solve_args(ok_all) else {
+        assert false
+        return
+    }
+    assert c4.method == SolveMethod.AllRuns
+
+    let ok_max_w: Vec<str> = ["solve", "in.raw", "4", "5", "6", "out.bin", "256", "32", "selective"]
+    let .Ok(c5) = try parse_solve_args(ok_max_w) else {
+        assert false
+        return
+    }
+    assert c5.workers == 256
+
+    let bad_method: Vec<str> = ["solve", "in.raw", "4", "5", "6", "out.bin", "2", "32", "bogus"]
+    assert (try parse_solve_args(bad_method)).is_err()
+
+    let bad_zero_z: Vec<str> = ["solve", "in.raw", "0", "5", "6", "out.bin", "2", "32", "selective"]
+    assert (try parse_solve_args(bad_zero_z)).is_err()
+
+    let bad_zero_w: Vec<str> = ["solve", "in.raw", "4", "5", "6", "out.bin", "0", "32", "selective"]
+    assert (try parse_solve_args(bad_zero_w)).is_err()
+
+    let bad_over_w: Vec<str> = ["solve", "in.raw", "4", "5", "6", "out.bin", "257", "32", "selective"]
+    match try parse_solve_args(bad_over_w) {
+        std.Result.Err { error } => assert error == KernelError.BadArgs
+        std.Result.Ok { .. } => assert false
+    }
+
+    let bad_huge_w: Vec<str> = ["solve", "in.raw", "4", "5", "6", "out.bin", "18446744073709551615", "32", "selective"]
+    match try parse_solve_args(bad_huge_w) {
+        std.Result.Err { error } => assert error == KernelError.BadArgs
+        std.Result.Ok { .. } => assert false
+    }
+
+    let bad_short: Vec<str> = ["solve", "in.raw", "4", "5"]
+    assert (try parse_solve_args(bad_short)).is_err()
+}
+
+test "render_slab_pass2 recompute rejects component count drift from concurrent file mutation" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("pore_recompute_guard_")?
+        defer {
+            let _ = try tmp.close()
+        }
+        let in_path = std.path.join(tmp.path(), "mutated.raw")
+        let out_path = std.path.join(tmp.path(), "out.bin")
+        // Backing file now has 3 isolated components on a 1x1x5 slab
+        std.sys.Fs.write(in_path, [1u8, 0u8, 1u8, 0u8, 1u8])?
+        std.sys.Fs.write(out_path, [0u8, 0u8, 0u8, 0u8, 0u8])?
+
+        let in_fd = std.sys.Fs.open(in_path, std.sys.OpenHow.Read)?
+        defer {
+            std.sys.Fs.close_quiet(move in_fd)
+        }
+        let out_fd = std.sys.Fs.open(out_path, std.sys.OpenHow.ReadWriteCreate)?
+        defer {
+            std.sys.Fs.close_quiet(move out_fd)
+        }
+
+        // Pass 1 recorded only 1 component, so accepted only covers [0, 1]
+        let slab = SlabMeta {
+            slab_start: 0
+            slab_bytes: 5
+            z_dim: 1
+            base: 0
+            num_components: 1
+            dominant: 0
+            payload: SlabPayload.Recompute
+            foreground: 1
+        }
+        let accepted: Vec<u8> = [0, 1]
+        let res = try render_slab_pass2(
+            in_fd.borrow().raw_fd(),
+            out_fd.borrow().raw_fd(),
+            slab,
+            1,
+            5,
+            accepted,
+        )
+        match res {
+            std.Result.Err { error } => assert error == KernelError.IoFailure
+            std.Result.Ok { .. } => assert false
+        }
+    }
+}
+
+test "solve_volume full parity across all methods, depths, and edge volumes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("pore_kernel_test_")?
+        defer {
+            let _ = try tmp.close()
+        }
+        let methods: Vec<SolveMethod> = [
+            SolveMethod.Selective,
+            SolveMethod.Adaptive,
+            SolveMethod.Recompute,
+            SolveMethod.AllRuns,
+        ]
+
+        let base_dir = tmp.path()
+        // Case 1: 1x1x1 foreground and background
+        let in_1fg = std.path.join(base_dir, "one_fg.raw")
+        let out_1fg = std.path.join(base_dir, "one_fg.out")
+        std.sys.Fs.write(in_1fg, [1u8])?
+        for m in methods {
+            let s = solve_volume(SolveConfig {
+                input_path: in_1fg.clone()
+                z_dim: 1
+                y_dim: 1
+                x_dim: 1
+                output_path: out_1fg.clone()
+                workers: 2
+                depth: 1
+                method: m
+            })?
+            assert s.foreground == 1
+            assert s.spanning == 1
+            assert s.spanning_networks == 1
+            let got = std.sys.Fs.read(out_1fg)?
+            assert got.len() == 1 && got[0] == 2
+        }
+
+        let in_1bg = std.path.join(base_dir, "one_bg.raw")
+        let out_1bg = std.path.join(base_dir, "one_bg.out")
+        std.sys.Fs.write(in_1bg, [0u8])?
+        for m in methods {
+            let s = solve_volume(SolveConfig {
+                input_path: in_1bg.clone()
+                z_dim: 1
+                y_dim: 1
+                x_dim: 1
+                output_path: out_1bg.clone()
+                workers: 2
+                depth: 1
+                method: m
+            })?
+            assert s.foreground == 0
+            assert s.spanning == 0
+            assert s.spanning_networks == 0
+            let got = std.sys.Fs.read(out_1bg)?
+            assert got.len() == 1 && got[0] == 0
+        }
+
+        // Case 2: Multi-slab U-turn (8 x 5 x 37) crossing z=3 three times + side branch
+        // + second independent spanning column + isolated non-spanning pore
+        let z_dim: u64 = 8
+        let y_dim: u64 = 5
+        let x_dim: u64 = 37
+        let plane = y_dim * x_dim
+        let mask = Vec.filled<u8>(z_dim * plane, 0)
+        let exp = Vec.filled<u8>(z_dim * plane, 0)
+        // Spanning path 1 (U-turn across z=3):
+        // z=0..5 at y=0, x=0
+        for z in 0..5 {
+            mask[z * plane + 0] = 1
+            exp[z * plane + 0] = 2
+        }
+        // z=4, y=0, x=0..18 (crosses 16B boundary!)
+        for x in 0..18 {
+            mask[4 * plane + x] = 1
+            exp[4 * plane + x] = 2
+        }
+        // z=1..5, y=0, x=17
+        for z in 1..5 {
+            mask[z * plane + 17] = 1
+            exp[z * plane + 17] = 2
+        }
+        // z=1, y=0, x=17..35 (crosses 32B boundary!)
+        for x in 17..35 {
+            mask[1 * plane + x] = 1
+            exp[1 * plane + x] = 2
+        }
+        // z=1..8, y=0, x=34
+        for z in 1..8 {
+            mask[z * plane + 34] = 1
+            exp[z * plane + 34] = 2
+        }
+        // Side branch on spanning path 1: z=3, y=0..3, x=34
+        for y in 0..3 {
+            mask[3 * plane + y * x_dim + 34] = 1
+            exp[3 * plane + y * x_dim + 34] = 2
+        }
+        // Second independent spanning path: all z at y=4, x=36
+        for z in 0..8 {
+            mask[z * plane + 4 * x_dim + 36] = 1
+            exp[z * plane + 4 * x_dim + 36] = 2
+        }
+        // Isolated non-spanning pore: z=2, y=2, x=15..18
+        for x in 15..18 {
+            mask[2 * plane + 2 * x_dim + x] = 1
+            exp[2 * plane + 2 * x_dim + x] = 1
+        }
+
+        let exp_fg: u64 = 0
+        let exp_span: u64 = 0
+        for i in 0..exp.len() {
+            if exp[i] > 0 {
+                exp_fg += 1
+            }
+            if exp[i] == 2 {
+                exp_span += 1
+            }
+        }
+
+        let in_u = std.path.join(base_dir, "uturn.raw")
+        let out_u = std.path.join(base_dir, "uturn.out")
+        std.sys.Fs.write(in_u, mask)?
+
+        let depths: Vec<u64> = [1, 2, 3, 64]
+        for d in depths {
+            for m in methods {
+                let s = solve_volume(SolveConfig {
+                    input_path: in_u.clone()
+                    z_dim: z_dim
+                    y_dim: y_dim
+                    x_dim: x_dim
+                    output_path: out_u.clone()
+                    workers: 3
+                    depth: d
+                    method: m
+                })?
+                assert s.foreground == exp_fg
+                assert s.spanning == exp_span
+                assert s.spanning_networks == 2
+                let got = std.sys.Fs.read(out_u)?
+                assert got.len() == exp.len()
+                for i in 0..exp.len() {
+                    assert got[i] == exp[i]
+                }
+            }
+        }
+
+        // Case 3: Fragmented 3D checkerboard (8 x 8 x 37) triggers adaptive recompute with 0 retained bytes
+        let cz: u64 = 8
+        let cy: u64 = 8
+        let cx: u64 = 37
+        let checker = Vec.filled<u8>(cz * cy * cx, 0)
+        for z in 0..cz {
+            for y in 0..cy {
+                for x in 0..cx {
+                    if (z + y + x) % 2 == 1 {
+                        checker[(z * cy + y) * cx + x] = 1
+                    }
+                }
+            }
+        }
+        let in_chk = std.path.join(base_dir, "checker.raw")
+        let out_chk_sel = std.path.join(base_dir, "checker_sel.out")
+        let out_chk_adp = std.path.join(base_dir, "checker_adp.out")
+        std.sys.Fs.write(in_chk, checker)?
+
+        let s_sel = solve_volume(SolveConfig {
+            input_path: in_chk.clone()
+            z_dim: cz
+            y_dim: cy
+            x_dim: cx
+            output_path: out_chk_sel.clone()
+            workers: 2
+            depth: 4
+            method: SolveMethod.Selective
+        })?
+        let s_adp = solve_volume(SolveConfig {
+            input_path: in_chk.clone()
+            z_dim: cz
+            y_dim: cy
+            x_dim: cx
+            output_path: out_chk_adp.clone()
+            workers: 2
+            depth: 4
+            method: SolveMethod.Adaptive
+        })?
+        assert s_adp.slabs == 2
+        assert s_adp.adaptive_recompute_slabs == 2
+        assert s_adp.retained_run_bytes == 0
+        assert s_sel.retained_run_bytes > 0
+        assert s_adp.foreground == s_sel.foreground
+        assert s_adp.spanning == 0 && s_sel.spanning == 0
+        let b_sel = std.sys.Fs.read(out_chk_sel)?
+        let b_adp = std.sys.Fs.read(out_chk_adp)?
+        assert b_sel.len() == b_adp.len()
+        for i in 0..b_sel.len() {
+            assert b_sel[i] == b_adp[i]
+        }
+
+        // Case 4: JSON formatting contains all required fields
+        let json_str = format_solve_json(s_adp).to_str()?
+        assert json_str.contains("\"foreground\":")
+        assert json_str.contains("\"spanning\":")
+        assert json_str.contains("\"corrected_voxels\":")
+        assert json_str.contains("\"runs\":")
+        assert json_str.contains("\"retained_run_bytes\":")
+        assert json_str.contains("\"spanning_networks\":")
+        assert json_str.contains("\"local_components\":")
+        assert json_str.contains("\"slabs\":")
+        assert json_str.contains("\"adaptive_recompute_slabs\":")
+        assert json_str.contains("\"scan_s\":")
+        assert json_str.contains("\"stitch_s\":")
+        assert json_str.contains("\"resolve_s\":")
+        assert json_str.contains("\"render_s\":")
+        assert json_str.contains("\"write_s\":")
+        assert json_str.contains("\"seconds\":")
+
+        // Case 5: Non-binary voxel in input file fails BadVoxel and creates no output file
+        let in_bad = std.path.join(base_dir, "bad.raw")
+        let out_bad = std.path.join(base_dir, "bad.out")
+        std.sys.Fs.write(in_bad, [0u8, 1u8, 0u8, 2u8])?
+        let bad_res = try solve_volume(SolveConfig {
+            input_path: in_bad.clone()
+            z_dim: 2
+            y_dim: 1
+            x_dim: 2
+            output_path: out_bad.clone()
+            workers: 2
+            depth: 1
+            method: SolveMethod.Selective
+        })
+        assert bad_res.is_err()
+        assert !std.sys.Fs.exists(out_bad)?
+
+        // Case 6: Input size mismatch fails BadInputSize
+        let mismatch_res = try solve_volume(SolveConfig {
+            input_path: in_1fg.clone()
+            z_dim: 2
+            y_dim: 2
+            x_dim: 2
+            output_path: out_bad.clone()
+            workers: 1
+            depth: 2
+            method: SolveMethod.Selective
+        })
+        assert mismatch_res.is_err()
+
+        // Case 7: Identical input and output path rejected
+        let same_res = try solve_volume(SolveConfig {
+            input_path: in_1fg.clone()
+            z_dim: 1
+            y_dim: 1
+            x_dim: 1
+            output_path: in_1fg.clone()
+            workers: 1
+            depth: 1
+            method: SolveMethod.Selective
+        })
+        assert same_res.is_err()
+    }
+}

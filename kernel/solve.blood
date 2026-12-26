@@ -1,0 +1,717 @@
+namespace kernel
+
+priv struct ResolveResult {
+    pub accepted: Vec<u8>
+    pub spanning_networks: u64
+}
+
+priv fn payload_retained_bytes(payload: SlabPayload) -> u64 {
+    match payload {
+        SlabPayload.Recompute => 0
+        SlabPayload.Packed { bytes } => bytes.len()
+        SlabPayload.RawRuns { span, .. } => span.len() * RAW_RUN_BYTES
+    }
+}
+
+@overflow(wrap)
+priv fn pack_exception_payload(
+    spans_v: [u64],
+    comps_v: [u32],
+    dominant: u32,
+    num_runs: u64,
+    dominant_count: u64,
+) -> SlabPayload {
+    if num_runs > dominant_count {
+        SlabPayload.Packed {
+            bytes: encode_exception_runs_packed(spans_v, comps_v, dominant, num_runs - dominant_count)
+        }
+    } else {
+        SlabPayload.Packed { bytes: Vec.new<u8>() }
+    }
+}
+
+priv fn finish_pass2_stats(
+    foreground: u64,
+    spanning: u64,
+    corrected_voxels: u64,
+    write_ns: u64,
+    t_start: u64,
+) -> Pass2Stats {
+    let total_ns = std.perf.now_ns() - t_start
+    let render_ns = if total_ns > write_ns { total_ns - write_ns } else { 0 }
+    Pass2Stats {
+        foreground: foreground
+        spanning: spanning
+        corrected_voxels: corrected_voxels
+        render_ns: render_ns
+        write_ns: write_ns
+    }
+}
+
+@overflow(wrap)
+priv fn scan_slab_pass1(
+    raw_fd: i32,
+    slab_start: u64,
+    z_dim: u64,
+    y_dim: u64,
+    x_dim: u64,
+    method: SolveMethod,
+) -> SlabPass1 needs { std.sys.Fs } fails { KernelError } {
+    let plane_size = x_dim * y_dim
+    let slab_bytes = z_dim * plane_size
+    let res = label_slab_stream(raw_fd, slab_start, z_dim, y_dim, x_dim)?
+    let num_runs = res.run_span.len()
+    let num_components = res.num_components
+
+    let spans_v = res.run_span.view_of()
+    let comps_v = res.run_comp.view_of()
+
+    let top_flat = Vec.new<u32>()
+    let top_len = Vec.new<u32>()
+    let top_comp = Vec.new<u32>()
+    let bot_flat = Vec.new<u32>()
+    let bot_len = Vec.new<u32>()
+    let bot_comp = Vec.new<u32>()
+
+    let plane_u32 = plane_size.to_u32()
+    let last_plane_u32 = ((z_dim - 1) * plane_size).to_u32()
+
+    let need_dom = num_components > 0 && (method == SolveMethod.Selective || method == SolveMethod.Adaptive)
+    let counts = if need_dom { Vec.filled<u32>(num_components.to_u64() + 1, 0) } else { Vec.new<u32>() }
+
+    let fg: u64 = 0
+    if need_dom {
+        let cnt_mut = counts.items.slice_mut(0, num_components.to_u64() + 1)
+        for i in 0..num_runs {
+            let ln = spans_v[i] >> 32
+            let cu = comps_v[i].to_u64()
+            fg += ln
+            cnt_mut[cu] = cnt_mut[cu] + 1
+        }
+    } else {
+        for i in 0..num_runs {
+            fg += spans_v[i] >> 32
+        }
+    }
+
+    // Extract top face prefix (st < plane_u32)
+    let ti: u64 = 0
+    while ti < num_runs {
+        let sp = spans_v[ti]
+        let st = sp.to_u32()
+        if st >= plane_u32 {
+            break
+        }
+        top_flat.push(st)
+        top_len.push((sp >> 32).to_u32())
+        top_comp.push(comps_v[ti])
+        ti += 1
+    }
+
+    // Binary search for bottom face suffix (first st >= last_plane_u32)
+    let lo: u64 = 0
+    let hi: u64 = num_runs
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if spans_v[mid].to_u32() < last_plane_u32 {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo < num_runs {
+        let bn = num_runs - lo
+        bot_flat.reserve(bn)
+        bot_len.reserve(bn)
+        bot_comp.reserve(bn)
+        for bi in lo..num_runs {
+            let sp = spans_v[bi]
+            bot_flat.push(sp.to_u32() - last_plane_u32)
+            bot_len.push((sp >> 32).to_u32())
+            bot_comp.push(comps_v[bi])
+        }
+    }
+
+    let dominant: u32 = 0
+    let dominant_count: u64 = 0
+    if need_dom {
+        let cnt_v = counts.view_of()
+        let best_c: u32 = 1
+        let best_cnt: u32 = 0
+        for c in 1..(num_components.to_u64() + 1) {
+            let cnt = cnt_v[c]
+            if cnt > best_cnt {
+                best_cnt = cnt
+                best_c = c.to_u32()
+            }
+        }
+        dominant = best_c
+        dominant_count = best_cnt.to_u64()
+    }
+
+    let adaptive_recomputed = false
+    let payload = if method == SolveMethod.Recompute {
+        if num_runs > 0 {
+            SlabPayload.Recompute
+        } else {
+            SlabPayload.Packed { bytes: Vec.new<u8>() }
+        }
+    } else if method == SolveMethod.AllRuns {
+        SlabPayload.RawRuns { span: move res.run_span, comp: move res.run_comp }
+    } else if method == SolveMethod.Adaptive {
+        if num_runs > 0 && (num_runs * ADAPTIVE_RUN_DENSITY_DEN > slab_bytes * ADAPTIVE_RUN_DENSITY_NUM || dominant_count * 2 < num_runs) {
+            adaptive_recomputed = true
+            SlabPayload.Recompute
+        } else {
+            pack_exception_payload(spans_v, comps_v, dominant, num_runs, dominant_count)
+        }
+    } else {
+        pack_exception_payload(spans_v, comps_v, dominant, num_runs, dominant_count)
+    }
+
+    SlabPass1 {
+        slab_start: slab_start
+        slab_bytes: slab_bytes
+        z_dim: z_dim
+        num_components: num_components
+        num_runs: num_runs
+        foreground: fg
+        dominant: dominant
+        adaptive_recomputed: adaptive_recomputed
+        payload: move payload
+        top_face: FaceRuns { flat: move top_flat, len: move top_len, comp: move top_comp }
+        bottom_face: FaceRuns { flat: move bot_flat, len: move bot_len, comp: move bot_comp }
+    }
+}
+
+@overflow(wrap)
+priv fn stitch_faces(
+    mut gparent: [u32],
+    a_face: FaceRuns,
+    a_base: u32,
+    b_face: FaceRuns,
+    b_base: u32,
+) {
+    let a_flat = a_face.flat.view_of()
+    let a_len = a_face.len.view_of()
+    let a_comp = a_face.comp.view_of()
+    let b_flat = b_face.flat.view_of()
+    let b_len = b_face.len.view_of()
+    let b_comp = b_face.comp.view_of()
+    let a_n = a_flat.len
+    let b_n = b_flat.len
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a_n && j < b_n {
+        let a0 = a_flat[i]
+        let a1 = a0 + a_len[i]
+        let b0 = b_flat[j]
+        let b1 = b0 + b_len[j]
+        if a1 <= b0 {
+            i += 1
+        } else if b1 <= a0 {
+            j += 1
+        } else {
+            uf_union(mut gparent, a_base + a_comp[i], b_base + b_comp[j])
+            if a1 < b1 {
+                i += 1
+            } else if b1 < a1 {
+                j += 1
+            } else {
+                i += 1
+                j += 1
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn resolve_spanning_components(
+    mut gparent: [u32],
+    total_local: u64,
+    inlet_face: FaceRuns,
+    inlet_base: u32,
+    outlet_face: FaceRuns,
+    outlet_base: u32,
+) -> ResolveResult {
+    let in_inlet = Vec.filled<u8>(total_local + 1, 0)
+    for i in 0..inlet_face.comp.len() {
+        let r = uf_find(mut gparent, inlet_base + inlet_face.comp[i])
+        in_inlet[r.to_u64()] = 1
+    }
+    let is_through = Vec.filled<u8>(total_local + 1, 0)
+    let spanning_networks: u64 = 0
+    for i in 0..outlet_face.comp.len() {
+        let r = uf_find(mut gparent, outlet_base + outlet_face.comp[i])
+        let ru = r.to_u64()
+        if in_inlet[ru] != 0 && is_through[ru] == 0 {
+            is_through[ru] = 1
+            spanning_networks += 1
+        }
+    }
+    let accepted = Vec.filled<u8>(total_local + 1, 0)
+    for g in 1..(total_local + 1) {
+        let r = uf_find(mut gparent, g.to_u32())
+        accepted[g] = is_through[r.to_u64()]
+    }
+    ResolveResult {
+        accepted: move accepted
+        spanning_networks: spanning_networks
+    }
+}
+
+@overflow(wrap)
+priv fn render_slab_recompute(
+    in_fd: i32,
+    out_fd: i32,
+    slab: SlabMeta,
+    y_dim: u64,
+    x_dim: u64,
+    accepted: [u8],
+    keep: bool,
+    chunk_cap: u64,
+    t_start: u64,
+) -> Pass2Stats needs { std.sys.Fs } fails { KernelError } {
+    let base = slab.base.to_u64()
+    let res = label_slab_stream(in_fd, slab.slab_start, slab.z_dim, y_dim, x_dim)?
+    if res.num_components != slab.num_components || base + res.num_components.to_u64() >= accepted.len {
+        fail .IoFailure
+    }
+    let buf = std.bytes.Bytes.zeroed(chunk_cap)
+    let nruns = res.run_span.len()
+    let spans_v = res.run_span.view_of()
+    let comps_v = res.run_comp.view_of()
+    let r_idx: u64 = 0
+    let fg: u64 = 0
+    let span: u64 = 0
+    let corr: u64 = 0
+    let write_ns: u64 = 0
+    let off: u64 = 0
+    while off < slab.slab_bytes {
+        let rem = slab.slab_bytes - off
+        let clen = if rem < chunk_cap { rem } else { chunk_cap }
+        let chunk_end = off + clen
+        let dst = buf.slice_mut(0, clen)
+        if off > 0 {
+            fill_bytes_simd(mut dst, VOXEL_BG)
+        }
+        while r_idx < nruns {
+            let sp = spans_v[r_idx]
+            let rs = sp.to_u32().to_u64()
+            if rs >= chunk_end {
+                break
+            }
+            let rl = (sp >> 32).to_u32().to_u64()
+            let re = rs + rl
+            let rc = comps_v[r_idx].to_u64()
+            let is_span = accepted[base + rc] != 0
+            let ov_s = if rs > off { rs } else { off }
+            let ov_e = if re < chunk_end { re } else { chunk_end }
+            let ov_len = ov_e - ov_s
+            let val: u8 = if is_span { VOXEL_SPANNING } else { VOXEL_NON_SPANNING }
+            fill_bytes_simd(mut dst[(ov_s - off)..(ov_e - off)], val)
+            fg += ov_len
+            if is_span {
+                span += ov_len
+            }
+            if is_span != keep {
+                corr += ov_len
+            }
+            if re <= chunk_end {
+                r_idx += 1
+            } else {
+                break
+            }
+        }
+        let tw0 = std.perf.now_ns()
+        pwrite_all(out_fd, buf.view_range(0, clen), slab.slab_start + off)?
+        write_ns += std.perf.now_ns() - tw0
+        off = chunk_end
+    }
+    finish_pass2_stats(fg, span, corr, write_ns, t_start)
+}
+
+@overflow(wrap)
+priv fn render_slab_raw_runs(
+    in_fd: i32,
+    out_fd: i32,
+    slab: SlabMeta,
+    raw_span_v: [u64],
+    raw_comp_v: [u32],
+    accepted: [u8],
+    keep: bool,
+    chunk_cap: u64,
+    t_start: u64,
+) -> Pass2Stats needs { std.sys.Fs } fails { KernelError } {
+    let base = slab.base.to_u64()
+    let buf = std.bytes.Bytes.with_capacity(chunk_cap)
+    let patch_val: u8 = if keep { VOXEL_NON_SPANNING } else { VOXEL_SPANNING }
+    let nruns = raw_span_v.len
+    let r_idx: u64 = 0
+    let corr: u64 = 0
+    let write_ns: u64 = 0
+    let off: u64 = 0
+    while off < slab.slab_bytes {
+        let rem = slab.slab_bytes - off
+        let clen = if rem < chunk_cap { rem } else { chunk_cap }
+        let chunk_end = off + clen
+        pread_exact(in_fd, mut buf, slab.slab_start + off, clen)?
+        let dst = buf.slice_mut(0, clen)
+        if keep {
+            double_bytes_simd(mut dst)
+        }
+        while r_idx < nruns {
+            let sp = raw_span_v[r_idx]
+            let rs = sp.to_u32().to_u64()
+            if rs >= chunk_end {
+                break
+            }
+            let rl = (sp >> 32).to_u32().to_u64()
+            let re = rs + rl
+            let rc = raw_comp_v[r_idx].to_u64()
+            let is_span = accepted[base + rc] != 0
+            if is_span != keep {
+                let ov_s = if rs > off { rs } else { off }
+                let ov_e = if re < chunk_end { re } else { chunk_end }
+                fill_bytes_simd(mut dst[(ov_s - off)..(ov_e - off)], patch_val)
+                corr += ov_e - ov_s
+            }
+            if re <= chunk_end {
+                r_idx += 1
+            } else {
+                break
+            }
+        }
+        let tw0 = std.perf.now_ns()
+        pwrite_all(out_fd, buf.view_of(), slab.slab_start + off)?
+        write_ns += std.perf.now_ns() - tw0
+        off = chunk_end
+    }
+    let span = if keep { slab.foreground - corr } else { corr }
+    finish_pass2_stats(slab.foreground, span, corr, write_ns, t_start)
+}
+
+@overflow(wrap)
+priv fn render_slab_packed(
+    in_fd: i32,
+    out_fd: i32,
+    slab: SlabMeta,
+    packed: [u8],
+    accepted: [u8],
+    keep: bool,
+    chunk_cap: u64,
+    t_start: u64,
+) -> Pass2Stats needs { std.sys.Fs } fails { KernelError } {
+    let base = slab.base.to_u64()
+    let buf = std.bytes.Bytes.with_capacity(chunk_cap)
+    let patch_val: u8 = if keep { VOXEL_NON_SPANNING } else { VOXEL_SPANNING }
+    let pcur: u64 = 0
+    let prev_start: u32 = 0
+    let cur_run = decode_next_varint_run(packed, mut pcur, mut prev_start)
+    let corr: u64 = 0
+    let write_ns: u64 = 0
+    let off: u64 = 0
+    while off < slab.slab_bytes {
+        let rem = slab.slab_bytes - off
+        let clen = if rem < chunk_cap { rem } else { chunk_cap }
+        let chunk_end = off + clen
+        pread_exact(in_fd, mut buf, slab.slab_start + off, clen)?
+        let dst = buf.slice_mut(0, clen)
+        if keep {
+            double_bytes_simd(mut dst)
+        }
+        while true {
+            let .Some(run) = cur_run else { break }
+            if run.start >= chunk_end {
+                break
+            }
+            let re = run.start + run.len
+            let is_span = accepted[base + run.comp] != 0
+            if is_span != keep {
+                let ov_s = if run.start > off { run.start } else { off }
+                let ov_e = if re < chunk_end { re } else { chunk_end }
+                fill_bytes_simd(mut dst[(ov_s - off)..(ov_e - off)], patch_val)
+                corr += ov_e - ov_s
+            }
+            if re <= chunk_end {
+                cur_run = decode_next_varint_run(packed, mut pcur, mut prev_start)
+            } else {
+                break
+            }
+        }
+        let tw0 = std.perf.now_ns()
+        pwrite_all(out_fd, buf.view_of(), slab.slab_start + off)?
+        write_ns += std.perf.now_ns() - tw0
+        off = chunk_end
+    }
+    let span = if keep { slab.foreground - corr } else { corr }
+    finish_pass2_stats(slab.foreground, span, corr, write_ns, t_start)
+}
+
+@overflow(wrap)
+priv fn render_slab_pass2(
+    in_fd: i32,
+    out_fd: i32,
+    slab: SlabMeta,
+    y_dim: u64,
+    x_dim: u64,
+    accepted: [u8],
+) -> Pass2Stats needs { std.sys.Fs } fails { KernelError } {
+    let t_start = std.perf.now_ns()
+    let base = slab.base.to_u64()
+    let keep = if slab.dominant == 0 {
+        false
+    } else {
+        accepted[base + slab.dominant.to_u64()] != 0
+    }
+    let chunk_cap = if slab.slab_bytes < STREAM_CHUNK_TARGET {
+        slab.slab_bytes
+    } else {
+        STREAM_CHUNK_TARGET
+    }
+    match slab.payload {
+        SlabPayload.Recompute => render_slab_recompute(
+            in_fd, out_fd, slab, y_dim, x_dim, accepted, keep, chunk_cap, t_start,
+        )?
+        SlabPayload.RawRuns { span, comp } => render_slab_raw_runs(
+            in_fd, out_fd, slab, span.view_of(), comp.view_of(), accepted, keep, chunk_cap, t_start,
+        )?
+        SlabPayload.Packed { bytes } => render_slab_packed(
+            in_fd, out_fd, slab, bytes.view_of(), accepted, keep, chunk_cap, t_start,
+        )?
+    }
+}
+
+pub fn solve_volume(cfg: SolveConfig) -> SolveSummary needs { std.sys.Fs, std.tasks.Tasks } fails { KernelError } {
+    let t_total_start = std.perf.now_ns()
+    if cfg.input_path == cfg.output_path || cfg.workers == 0 || cfg.workers > MAX_WORKERS || cfg.depth == 0 {
+        fail .BadArgs
+    }
+
+    let plane_size = cfg.x_dim * cfg.y_dim
+    let total_bytes = cfg.z_dim * plane_size
+
+    let in_fd = std.sys.Fs.open(cfg.input_path, std.sys.OpenHow.Read) catch {
+        std.sys.IoError { .. } => fail .IoFailure
+    }
+    defer {
+        std.sys.Fs.close_quiet(move in_fd)
+    }
+
+    let in_stat = std.sys.Fs.stat_fd(in_fd) catch {
+        std.sys.IoError { .. } => fail .IoFailure
+    }
+    if in_stat.len != total_bytes {
+        fail .BadInputSize
+    }
+
+    // Refuse if output_path already refers to the same file as input_path
+    let same_file = try {
+        let probe = std.sys.Fs.open(cfg.output_path, std.sys.OpenHow.Read)?
+        defer {
+            std.sys.Fs.close_quiet(move probe)
+        }
+        let ost = std.sys.Fs.stat_fd(probe)?
+        match (in_stat.file_id(), ost.file_id()) {
+            (.Some(a), .Some(b)) => a == b
+            _ => false
+        }
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if same_file {
+        fail .BadArgs
+    }
+
+    let raw_in_fd = in_fd.borrow().raw_fd()
+    let num_slabs = (cfg.z_dim + cfg.depth - 1) / cfg.depth
+    let wave_raw = cfg.workers * WAVE_MULT
+    let wave_size = if wave_raw > WAVE_MIN { wave_raw } else { WAVE_MIN }
+
+    let slabs = Vec.with_capacity<SlabMeta>(num_slabs)
+    let gparent = Vec.new<u32>()
+    gparent.push(0)
+
+    let inlet_face = FaceRuns { flat: Vec.new<u32>(), len: Vec.new<u32>(), comp: Vec.new<u32>() }
+    let inlet_base: u32 = 0
+    let prev_bot_face = FaceRuns { flat: Vec.new<u32>(), len: Vec.new<u32>(), comp: Vec.new<u32>() }
+    let prev_bot_base: u32 = 0
+    let has_prev = false
+
+    let total_local: u64 = 0
+    let total_runs: u64 = 0
+    let retained_run_bytes: u64 = 0
+    let adaptive_recompute_slabs: u64 = 0
+    let scan_ns: u64 = 0
+    let stitch_ns: u64 = 0
+
+    let z_dim = cfg.z_dim
+    let y_dim = cfg.y_dim
+    let x_dim = cfg.x_dim
+    let depth = cfg.depth
+    let method = cfg.method
+    let workers = cfg.workers
+
+    let slab_offset: u64 = 0
+    while slab_offset < num_slabs {
+        let rem_slabs = num_slabs - slab_offset
+        let wave_len = if rem_slabs < wave_size { rem_slabs } else { wave_size }
+
+        let t_scan0 = std.perf.now_ns()
+        let wave_res = std.tasks.all_n<SlabPass1, KernelError>(wave_len, workers, |local_i| -> std.Result<SlabPass1, KernelError> {
+            let s_idx = slab_offset + local_i
+            let z0 = s_idx * depth
+            let z_rem = z_dim - z0
+            let sz = if z_rem < depth { z_rem } else { depth }
+            let s_start = z0 * plane_size
+            try scan_slab_pass1(raw_in_fd, s_start, sz, y_dim, x_dim, method)
+        })
+        scan_ns += std.perf.now_ns() - t_scan0
+
+        let wave_slabs = match wave_res {
+            std.Result.Ok { value } => move value
+            std.Result.Err { error } => fail error
+        }
+
+        let t_st0 = std.perf.now_ns()
+        for sp in move wave_slabs {
+            if total_local + sp.num_components.to_u64() > MAX_SLAB_BYTES {
+                fail .TooManyComponents
+            }
+            let base_u32 = total_local.to_u32()
+            let nc = sp.num_components.to_u64()
+            gparent.reserve(nc)
+            for k in 1..(nc + 1) {
+                gparent.push((total_local + k).to_u32())
+            }
+            if !has_prev {
+                inlet_face = move sp.top_face
+                inlet_base = base_u32
+                has_prev = true
+            } else {
+                let gp_mut = gparent.items.slice_mut(0, gparent.len())
+                stitch_faces(mut gp_mut, prev_bot_face, prev_bot_base, sp.top_face, base_u32)
+            }
+            prev_bot_face = move sp.bottom_face
+            prev_bot_base = base_u32
+
+            total_local += nc
+            total_runs += sp.num_runs
+            if sp.adaptive_recomputed {
+                adaptive_recompute_slabs += 1
+            }
+            retained_run_bytes += payload_retained_bytes(sp.payload)
+
+            slabs.push(SlabMeta {
+                slab_start: sp.slab_start
+                slab_bytes: sp.slab_bytes
+                z_dim: sp.z_dim
+                base: base_u32
+                num_components: sp.num_components
+                dominant: sp.dominant
+                payload: move sp.payload
+                foreground: sp.foreground
+            })
+        }
+        stitch_ns += std.perf.now_ns() - t_st0
+        slab_offset += wave_len
+    }
+
+    let t_res0 = std.perf.now_ns()
+    let gp_mut = gparent.items.slice_mut(0, gparent.len())
+    let resolved = resolve_spanning_components(
+        mut gp_mut,
+        total_local,
+        inlet_face,
+        inlet_base,
+        prev_bot_face,
+        prev_bot_base,
+    )
+    let resolve_ns = std.perf.now_ns() - t_res0
+    let accepted = move resolved.accepted
+    let spanning_networks = resolved.spanning_networks
+
+    let t_out_open0 = std.perf.now_ns()
+    let out_fd = std.sys.Fs.open(cfg.output_path, std.sys.OpenHow.ReadWriteCreate) catch {
+        std.sys.IoError { .. } => fail .IoFailure
+    }
+    let out_size_ok = try {
+        let ost = std.sys.Fs.stat_fd(out_fd)?
+        if ost.len != total_bytes {
+            std.sys.Fs.truncate(out_fd, total_bytes)?
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !out_size_ok {
+        std.sys.Fs.close_quiet(move out_fd)
+        fail .IoFailure
+    }
+    let out_open_ns = std.perf.now_ns() - t_out_open0
+    let raw_out_fd = out_fd.borrow().raw_fd()
+
+    let t_p2_0 = std.perf.now_ns()
+    let p2_res = std.tasks.all_n<Pass2Stats, KernelError>(num_slabs, workers, |s_idx| -> std.Result<Pass2Stats, KernelError> {
+        try render_slab_pass2(raw_in_fd, raw_out_fd, slabs[s_idx], y_dim, x_dim, accepted)
+    })
+    let pass2_wall_ns = std.perf.now_ns() - t_p2_0
+
+    let t_out_close0 = std.perf.now_ns()
+    let close_err = try {
+        std.sys.Fs.close(move out_fd)?
+        false
+    } catch {
+        std.sys.IoError { .. } => true
+    }
+    let out_close_ns = std.perf.now_ns() - t_out_close0
+
+    let p2_stats = match p2_res {
+        std.Result.Ok { value } => move value
+        std.Result.Err { error } => fail error
+    }
+    if close_err {
+        fail .IoFailure
+    }
+
+    let foreground: u64 = 0
+    let spanning: u64 = 0
+    let corrected_voxels: u64 = 0
+    let sum_render_ns: u64 = 0
+    let sum_write_ns: u64 = 0
+    for st in p2_stats {
+        foreground += st.foreground
+        spanning += st.spanning
+        corrected_voxels += st.corrected_voxels
+        sum_render_ns += st.render_ns
+        sum_write_ns += st.write_ns
+    }
+
+    let sum_rw = sum_render_ns + sum_write_ns
+    let p2_write_ns = if sum_rw == 0 {
+        0
+    } else {
+        (pass2_wall_ns.to_f64() * (sum_write_ns.to_f64() / sum_rw.to_f64())).to_u64()
+    }
+    let render_ns = if pass2_wall_ns > p2_write_ns { pass2_wall_ns - p2_write_ns } else { 0 }
+    let write_ns = p2_write_ns + out_open_ns + out_close_ns
+    let total_ns = std.perf.now_ns() - t_total_start
+
+    SolveSummary {
+        foreground: foreground
+        spanning: spanning
+        corrected_voxels: corrected_voxels
+        runs: total_runs
+        retained_run_bytes: retained_run_bytes
+        spanning_networks: spanning_networks
+        local_components: total_local
+        slabs: num_slabs
+        adaptive_recompute_slabs: adaptive_recompute_slabs
+        scan_ns: scan_ns
+        stitch_ns: stitch_ns
+        resolve_ns: resolve_ns
+        render_ns: render_ns
+        write_ns: write_ns
+        total_ns: total_ns
+    }
+}

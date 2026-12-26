@@ -1,0 +1,306 @@
+namespace kernel
+
+const MAX_SLAB_BYTES: u64 = 0xFFFF_FFFF
+const STREAM_CHUNK_TARGET: u64 = 524288
+const MAX_WORKERS: u64 = 256
+const ADAPTIVE_RUN_DENSITY_NUM: u64 = 2
+const ADAPTIVE_RUN_DENSITY_DEN: u64 = 25
+const WAVE_MIN: u64 = 16
+const WAVE_MULT: u64 = 4
+const MASK16_ALL_ONES: u32 = 0xFFFF
+const U32_ALL_ONES: u32 = 0xFFFF_FFFF
+const VARINT_CONT_BIT: u32 = 0x80
+const VARINT_PAYLOAD_MASK: u32 = 0x7F
+const VARINT_CONT_BYTE: u8 = 0x80
+const VARINT_PAYLOAD_BYTE: u8 = 0x7F
+const ASCII_ZERO: u8 = 48
+const ASCII_NINE: u8 = 57
+const ASCII_DOT: u8 = 46
+const VOXEL_BG: u8 = 0
+const VOXEL_NON_SPANNING: u8 = 1
+const VOXEL_SPANNING: u8 = 2
+const RAW_RUN_BYTES: u64 = 12
+const INIT_RUN_CAP_DIV: u64 = 32
+const INIT_RUN_CAP_MIN: u64 = 64
+const NS_PER_SEC: u64 = 1000000000
+const NS_FIRST_DIGIT_DIV: u64 = 100000000
+
+pub struct StreamLabelResult {
+    pub num_components: u32
+    pub run_span: Vec<u64>
+    pub run_comp: Vec<u32>
+}
+
+pub struct LabelResult {
+    pub num_components: u32
+    pub run_flat_start: Vec<u32>
+    pub run_len: Vec<u32>
+    pub run_comp: Vec<u32>
+}
+
+@derive(Copy)
+pub struct CliConfig {
+    pub x_dim: u64
+    pub y_dim: u64
+    pub exact_bytes: Option<u64>
+}
+
+@derive(Copy, std.Eq)
+pub enum KernelError {
+    BadArgs
+    BadInputSize
+    BadVoxel
+    TooManyComponents
+    IoFailure
+}
+
+@derive(Copy, std.Eq)
+pub enum SolveMethod {
+    Selective
+    Adaptive
+    Recompute
+    AllRuns
+}
+
+pub struct SolveConfig {
+    pub input_path: str
+    pub z_dim: u64
+    pub y_dim: u64
+    pub x_dim: u64
+    pub output_path: str
+    pub workers: u64
+    pub depth: u64
+    pub method: SolveMethod
+}
+
+pub struct FaceRuns {
+    pub flat: Vec<u32>
+    pub len: Vec<u32>
+    pub comp: Vec<u32>
+}
+
+pub enum SlabPayload {
+    Recompute
+    RawRuns { span: Vec<u64>, comp: Vec<u32> }
+    Packed { bytes: Vec<u8> }
+}
+
+pub struct SlabPass1 {
+    pub slab_start: u64
+    pub slab_bytes: u64
+    pub z_dim: u64
+    pub num_components: u32
+    pub num_runs: u64
+    pub foreground: u64
+    pub dominant: u32
+    pub adaptive_recomputed: bool
+    pub payload: SlabPayload
+    pub top_face: FaceRuns
+    pub bottom_face: FaceRuns
+}
+
+pub struct SlabMeta {
+    pub slab_start: u64
+    pub slab_bytes: u64
+    pub z_dim: u64
+    pub base: u32
+    pub num_components: u32
+    pub dominant: u32
+    pub payload: SlabPayload
+    pub foreground: u64
+}
+
+@derive(Copy)
+pub struct Pass2Stats {
+    pub foreground: u64
+    pub spanning: u64
+    pub corrected_voxels: u64
+    pub render_ns: u64
+    pub write_ns: u64
+}
+
+pub struct SolveSummary {
+    pub foreground: u64
+    pub spanning: u64
+    pub corrected_voxels: u64
+    pub runs: u64
+    pub retained_run_bytes: u64
+    pub spanning_networks: u64
+    pub local_components: u64
+    pub slabs: u64
+    pub adaptive_recompute_slabs: u64
+    pub scan_ns: u64
+    pub stitch_ns: u64
+    pub resolve_ns: u64
+    pub render_ns: u64
+    pub write_ns: u64
+    pub total_ns: u64
+}
+
+priv fn parse_positive_u64(s: str) -> u64 fails { KernelError } {
+    if s.is_empty() {
+        fail .BadArgs
+    }
+    let bytes: [u8] = s
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b < ASCII_ZERO || b > ASCII_NINE {
+            fail .BadArgs
+        }
+    }
+    let val = std.num.parse_u64(s) catch {
+        std.Malformed { .. } => fail .BadArgs
+        std.Overflow { .. } => fail .BadArgs
+    }
+    if val == 0 {
+        fail .BadArgs
+    }
+    val
+}
+
+priv fn parse_positive_u32(s: str) -> u64 fails { KernelError } {
+    let val = parse_positive_u64(s)?
+    if val > MAX_SLAB_BYTES {
+        fail .BadArgs
+    }
+    val
+}
+
+pub fn parse_solve_args(args: [str]) -> SolveConfig fails { KernelError } {
+    if args.len() != 9 || args[0] != "solve" {
+        fail .BadArgs
+    }
+    let input_path = args[1]
+    let z_dim = parse_positive_u64(args[2])?
+    let y_dim = parse_positive_u32(args[3])?
+    let x_dim = parse_positive_u32(args[4])?
+    let output_path = args[5]
+    let workers = parse_positive_u64(args[6])?
+    if workers == 0 || workers > MAX_WORKERS {
+        fail .BadArgs
+    }
+    let depth = parse_positive_u64(args[7])?
+    let method_str = args[8]
+    if input_path.is_empty() || output_path.is_empty() {
+        fail .BadArgs
+    }
+    if x_dim > MAX_SLAB_BYTES / y_dim {
+        fail .BadArgs
+    }
+    let plane_size = x_dim * y_dim
+    let max_slab_z = if depth < z_dim { depth } else { z_dim }
+    if max_slab_z > MAX_SLAB_BYTES / plane_size {
+        fail .BadArgs
+    }
+    if z_dim > std.sys.MAX_FILE_LEN / plane_size {
+        fail .BadArgs
+    }
+    let method = if method_str == "selective" {
+        SolveMethod.Selective
+    } else if method_str == "adaptive" {
+        SolveMethod.Adaptive
+    } else if method_str == "recompute" {
+        SolveMethod.Recompute
+    } else if method_str == "all-runs" {
+        SolveMethod.AllRuns
+    } else {
+        fail .BadArgs
+    }
+    SolveConfig {
+        input_path: input_path.clone()
+        z_dim: z_dim
+        y_dim: y_dim
+        x_dim: x_dim
+        output_path: output_path.clone()
+        workers: workers
+        depth: depth
+        method: method
+    }
+}
+
+pub fn parse_args(args: [str]) -> CliConfig fails { KernelError } {
+    if args.len() != 2 && args.len() != 3 {
+        fail .BadArgs
+    }
+    let x_dim = parse_positive_u32(args[0])?
+    let y_dim = parse_positive_u32(args[1])?
+    if x_dim > MAX_SLAB_BYTES / y_dim {
+        fail .BadArgs
+    }
+    let exact_bytes: Option<u64> = if args.len() == 3 {
+        let n = parse_positive_u32(args[2])?
+        if n % (x_dim * y_dim) != 0 {
+            fail .BadInputSize
+        }
+        .Some(n)
+    } else {
+        .None
+    }
+    CliConfig {
+        x_dim: x_dim
+        y_dim: y_dim
+        exact_bytes: exact_bytes
+    }
+}
+
+pub fn encode_result(res: LabelResult) -> std.bytes.Bytes {
+    let num_runs = res.run_flat_start.len()
+    let out = std.bytes.Bytes.with_capacity(8 + num_runs * RAW_RUN_BYTES)
+    out.push_u32_le(res.num_components)
+    out.push_u32_le(num_runs.to_u32())
+    for i in 0..num_runs {
+        out.push_u32_le(res.run_flat_start[i])
+        out.push_u32_le(res.run_len[i])
+        out.push_u32_le(res.run_comp[i])
+    }
+    out
+}
+
+priv fn push_ns_as_sec(mut b: std.bytes.Bytes, ns: u64) {
+    let sec = ns / NS_PER_SEC
+    let rem = ns % NS_PER_SEC
+    b.push_u64(sec)
+    b.push_byte(ASCII_DOT)
+    let div: u64 = NS_FIRST_DIGIT_DIV
+    while div >= 1 {
+        let d = (rem / div) % 10
+        b.push_byte((ASCII_ZERO.to_u64() + d).to_u8())
+        div = div / 10
+    }
+}
+
+pub fn format_solve_json(s: SolveSummary) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(512)
+    b.push_str("{\"foreground\": ")
+    b.push_u64(s.foreground)
+    b.push_str(", \"spanning\": ")
+    b.push_u64(s.spanning)
+    b.push_str(", \"corrected_voxels\": ")
+    b.push_u64(s.corrected_voxels)
+    b.push_str(", \"runs\": ")
+    b.push_u64(s.runs)
+    b.push_str(", \"retained_run_bytes\": ")
+    b.push_u64(s.retained_run_bytes)
+    b.push_str(", \"spanning_networks\": ")
+    b.push_u64(s.spanning_networks)
+    b.push_str(", \"local_components\": ")
+    b.push_u64(s.local_components)
+    b.push_str(", \"slabs\": ")
+    b.push_u64(s.slabs)
+    b.push_str(", \"adaptive_recompute_slabs\": ")
+    b.push_u64(s.adaptive_recompute_slabs)
+    b.push_str(", \"scan_s\": ")
+    push_ns_as_sec(mut b, s.scan_ns)
+    b.push_str(", \"stitch_s\": ")
+    push_ns_as_sec(mut b, s.stitch_ns)
+    b.push_str(", \"resolve_s\": ")
+    push_ns_as_sec(mut b, s.resolve_ns)
+    b.push_str(", \"render_s\": ")
+    push_ns_as_sec(mut b, s.render_ns)
+    b.push_str(", \"write_s\": ")
+    push_ns_as_sec(mut b, s.write_ns)
+    b.push_str(", \"seconds\": ")
+    push_ns_as_sec(mut b, s.total_ns)
+    b.push_str("}\n")
+    b
+}
