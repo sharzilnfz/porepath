@@ -18,7 +18,7 @@ make -C metal clean  # removes ./metal/pore-metal
 ./metal/pore-metal INPUT.raw Z Y X OUTPUT.bin
 ```
 
-- **Input (`INPUT.raw`)**: `Z * Y * X` raw `uint8` bytes in C order `(z, y, x)` (`x` fastest). `0` = solid rock, `1` (any non-zero) = pore.
+- **Input (`INPUT.raw`)**: `Z * Y * X` raw `uint8` bytes in C order `(z, y, x)` (`x` fastest). `0` = solid rock, `1` = pore.
 - **Output (`OUTPUT.bin`)**: same layout and size (`uint8` bytes):
   - `0` — solid rock
   - `1` — pore not belonging to any spanning component
@@ -34,15 +34,6 @@ Five compute passes in a single `MTLCommandBuffer` over unified memory (`storage
 3. `flatten_labels`: compresses every pore voxel directly to its canonical root.
 4. `mark_faces`: scans only the `z = 0` and `z = Z - 1` faces (`Y * X` threads), setting a 2-bit flag per root (`bit 0` = touches `z = 0`, `bit 1` = touches `z = Z - 1`) in a packed `ceil(N / 16)` `atomic_uint` buffer. Naturally handles `Z = 1`.
 5. `classify_output`: writes `0`, `1`, or `2` in-place back into the shared I/O buffer.
-
-## Verified Performance (Apple M1, 7-core GPU)
-
-| Volume | Porosity | GPU time |
-|---|---|---|
-| `128 x 128 x 128` (2.1M voxels) | `p = 0.32` | ~5–6 ms |
-| `256 x 256 x 256` (16.8M voxels) | `p = 0.32` | ~39–45 ms |
-| `256 x 256 x 256` (all-pore stress) | `p = 1.00` | ~52 ms |
-| `512 x 512 x 512` (134.2M voxels) | `p = 0.32` | ~231 ms |
 
 ## Limitations
 

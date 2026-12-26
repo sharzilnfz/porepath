@@ -332,6 +332,10 @@ func run() throws {
 
     let tReadStart = CFAbsoluteTimeGetCurrent()
     try readExactFile(path: inputPath, into: ioBuffer.contents(), expectedBytes: ioByteCount)
+    let bytes = UnsafeBufferPointer(start: ioBuffer.contents().assumingMemoryBound(to: UInt8.self), count: ioByteCount)
+    if bytes.contains(where: { $0 > 1 }) {
+        throw CLIError.message("Expected binary input (0 or 1)")
+    }
     let tReadEnd = CFAbsoluteTimeGetCurrent()
 
     var params = VolumeParams(

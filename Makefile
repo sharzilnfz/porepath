@@ -28,3 +28,12 @@ serve: demo
 
 benchmark: build data/font.raw
 	uv run python bench.py data/font.raw 300 288 288 --methods selective all-runs compressed reference --workers 1 2 4 --repeat 5 --depth 32 --csv out/font.csv
+
+.PHONY: reproduce
+reproduce: build gpu
+	uv run python samples.py font
+	uv run python samples.py berea
+	uv run python bench.py data/font.raw 300 288 288 --methods selective compressed reference metal all-runs packed-all --csv out/font.csv
+	uv run python bench.py data/Berea128.raw 128 724 724 --methods selective compressed reference packed-all metal --workers 1 4 --csv out/berea.csv
+	uv run python bench.py data/random.raw 96 96 96 --methods selective compressed reference packed-all metal --workers 1 4 --csv out/fragmented.csv
+	for n in 1 2 4; do uv run python bench.py data/weak$$n.raw $$((32*n)) 724 724 --methods selective --workers $$n --csv out/weak$$n.csv || exit 1; done

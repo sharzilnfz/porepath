@@ -73,3 +73,16 @@ def test_errors(tmp_path):
         with pytest.raises(ValueError):
             run(file, shape, tmp_path)
     assert not (tmp_path / "result.json").exists()
+
+
+@pytest.mark.parametrize("method", ["selective", "reference", "compressed", "metal"])
+def test_nonbinary_rejected(method, tmp_path):
+    if method == "metal" and not (ROOT / "metal/pore-metal").is_file():
+        pytest.skip("Optional Metal unavailable")
+    file = tmp_path / "bad.raw"
+    file.write_bytes(bytes([0, 1, 0, 255]))
+    import subprocess
+
+    with pytest.raises((ValueError, subprocess.CalledProcessError)):
+        run(file, (2, 1, 2), tmp_path, method, depth=1)
+    assert not (tmp_path / "volume.bin").exists()

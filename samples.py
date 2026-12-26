@@ -5,6 +5,7 @@ import gzip
 import hashlib
 import urllib.request
 from pathlib import Path
+
 import numpy as np
 
 SAMPLES = {
@@ -42,9 +43,19 @@ def prepare(name):
     if path.stat().st_size != np.prod(shape):
         raise ValueError("Unexpected shape")
     print(path, *shape)
+    raw = np.memmap(path, dtype=np.uint8, mode="r", shape=shape)
     if name == "font":
-        raw = np.memmap(path, dtype=np.uint8, mode="r", shape=shape)
         raw[102:198, 96:192, 96:192].tofile(data / "Fontainebleau.raw")
+
+        fragmented = np.random.default_rng(449).random((96, 96, 96)) < 0.315
+        fragmented.astype(np.uint8).tofile(data / "random.raw")
+    else:
+        raw[448:576].tofile(data / "Berea128.raw")
+        # Same workload per worker. Only the number of slabs changes.
+        for workers in [1, 2, 4]:
+            with (data / f"weak{workers}.raw").open("wb") as out:
+                for _ in range(workers):
+                    raw[448:480].tofile(out)
 
 
 if __name__ == "__main__":

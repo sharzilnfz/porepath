@@ -186,6 +186,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = ap.parse_args(argv)
 
+    if min(args.repeat, args.depth, *args.workers, args.z, args.y, args.x) < 1:
+        ap.error("repeat, dimensions, workers and depth must be positive")
+    if args.input.resolve() == args.csv.resolve():
+        ap.error("CSV path must differ from input")
     dims = (args.z, args.y, args.x)
     order = list(
         dict.fromkeys(
@@ -223,7 +227,7 @@ def main(argv: list[str] | None = None) -> int:
 
     args.csv.parent.mkdir(parents=True, exist_ok=True)
     with args.csv.open("w", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=CSV_FIELDS)
+        w = csv.DictWriter(f, fieldnames=CSV_FIELDS, lineterminator="\n")
         w.writeheader()
         w.writerows(rows)
     assert ref_sha is not None
