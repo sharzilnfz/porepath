@@ -11,14 +11,15 @@ priv struct DecodedRun {
 @overflow(wrap)
 priv fn uf_find(mut parent: [u32], start: u32) -> u32 {
     let x = start
-    while true {
-        let p = parent[x.to_u64()]
-        if p == x {
-            return x
-        }
+    let p = parent[x.to_u64()]
+    while p != x {
         let gp = parent[p.to_u64()]
+        if gp == p {
+            return p
+        }
         parent[x.to_u64()] = gp
         x = gp
+        p = parent[x.to_u64()]
     }
     x
 }

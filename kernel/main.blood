@@ -11,6 +11,15 @@ priv fn run_cli() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.tasks.Task
         }
         return
     }
+    if args.len() >= 1 && args[0] == "solve-bit" {
+        let cfg = parse_solve_bit_args(args)?
+        let summary = solve_volume_bit(cfg)?
+        let json_line = format_solve_json(summary)
+        std.sys.Stdio.write_out(json_line) catch {
+            std.sys.IoError { .. } => fail .IoFailure
+        }
+        return
+    }
     let cfg = parse_args(args)?
     let input = match cfg.exact_bytes {
         .Some(n) => read_exact_bytes(n)?
@@ -32,7 +41,7 @@ pub fn main() -> u8 {
             0
         } catch {
             KernelError.BadArgs => {
-                std.sys.Stdio.eprintln("usage: pore-kernel <X> <Y> [exact_bytes] | pore-kernel solve <input_path> <Z> <Y> <X> <output_path> <workers> <depth> <method>")
+                std.sys.Stdio.eprintln("usage: pore-kernel <X> <Y> [exact_bytes] | pore-kernel solve <input_path> <Z> <Y> <X> <output_path> <workers> <depth> <method> | pore-kernel solve-bit <in.bit> <Z> <Y> <X> <out.span.bit> <workers> <depth> <method>")
                 2
             }
             KernelError.BadInputSize => {

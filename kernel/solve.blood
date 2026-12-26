@@ -200,26 +200,74 @@ priv fn stitch_faces(
     let b_comp = b_face.comp.view_of()
     let a_n = a_flat.len
     let b_n = b_flat.len
+    if a_n == 0 || b_n == 0 {
+        return
+    }
     let i: u64 = 0
     let j: u64 = 0
-    while i < a_n && j < b_n {
-        let a0 = a_flat[i]
-        let a1 = a0 + a_len[i]
-        let b0 = b_flat[j]
-        let b1 = b0 + b_len[j]
+    let a0 = a_flat[0]
+    let a1 = a0 + a_len[0]
+    let b0 = b_flat[0]
+    let b1 = b0 + b_len[0]
+    let last_ca: u32 = 0
+    let last_cb: u32 = 0
+    while true {
         if a1 <= b0 {
             i += 1
+            if i >= a_n {
+                break
+            }
+            a0 = a_flat[i]
+            a1 = a0 + a_len[i]
         } else if b1 <= a0 {
             j += 1
+            if j >= b_n {
+                break
+            }
+            b0 = b_flat[j]
+            b1 = b0 + b_len[j]
         } else {
-            uf_union(mut gparent, a_base + a_comp[i], b_base + b_comp[j])
+            let ca = a_base + a_comp[i]
+            let cb = b_base + b_comp[j]
+            if ca != last_ca || cb != last_cb {
+                last_ca = ca
+                last_cb = cb
+                let pa = gparent[ca.to_u64()]
+                let pb = gparent[cb.to_u64()]
+                if pa != pb {
+                    let ra = uf_find(mut gparent, pa)
+                    let rb = uf_find(mut gparent, pb)
+                    if ra < rb {
+                        gparent[rb.to_u64()] = ra
+                    } else if rb < ra {
+                        gparent[ra.to_u64()] = rb
+                    }
+                }
+            }
             if a1 < b1 {
                 i += 1
+                if i >= a_n {
+                    break
+                }
+                a0 = a_flat[i]
+                a1 = a0 + a_len[i]
             } else if b1 < a1 {
                 j += 1
+                if j >= b_n {
+                    break
+                }
+                b0 = b_flat[j]
+                b1 = b0 + b_len[j]
             } else {
                 i += 1
                 j += 1
+                if i >= a_n || j >= b_n {
+                    break
+                }
+                a0 = a_flat[i]
+                a1 = a0 + a_len[i]
+                b0 = b_flat[j]
+                b1 = b0 + b_len[j]
             }
         }
     }
@@ -637,10 +685,18 @@ pub fn solve_volume(cfg: SolveConfig) -> SolveSummary needs { std.sys.Fs, std.ta
     }
     let out_size_ok = try {
         let ost = std.sys.Fs.stat_fd(out_fd)?
-        if ost.len != total_bytes {
-            std.sys.Fs.truncate(out_fd, total_bytes)?
+        let alias = match (in_stat.file_id(), ost.file_id()) {
+            (.Some(a), .Some(b)) => a == b
+            _ => false
         }
-        true
+        if alias {
+            false
+        } else {
+            if ost.len != total_bytes {
+                std.sys.Fs.truncate(out_fd, total_bytes)?
+            }
+            true
+        }
     } catch {
         std.sys.IoError { .. } => false
     }

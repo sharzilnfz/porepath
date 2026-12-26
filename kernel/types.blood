@@ -9,6 +9,9 @@ const WAVE_MIN: u64 = 16
 const WAVE_MULT: u64 = 4
 const MASK16_ALL_ONES: u32 = 0xFFFF
 const U32_ALL_ONES: u32 = 0xFFFF_FFFF
+const U64_ALL_ONES: u64 = 0xFFFF_FFFF_FFFF_FFFF
+const BITS_PER_WORD: u64 = 64
+const BYTES_PER_WORD: u64 = 8
 const VARINT_CONT_BIT: u32 = 0x80
 const VARINT_PAYLOAD_MASK: u32 = 0x7F
 const VARINT_CONT_BYTE: u8 = 0x80
@@ -166,6 +169,20 @@ priv fn parse_positive_u32(s: str) -> u64 fails { KernelError } {
     val
 }
 
+priv fn parse_solve_method(method_str: str) -> SolveMethod fails { KernelError } {
+    if method_str == "selective" {
+        SolveMethod.Selective
+    } else if method_str == "adaptive" {
+        SolveMethod.Adaptive
+    } else if method_str == "recompute" {
+        SolveMethod.Recompute
+    } else if method_str == "all-runs" {
+        SolveMethod.AllRuns
+    } else {
+        fail .BadArgs
+    }
+}
+
 pub fn parse_solve_args(args: [str]) -> SolveConfig fails { KernelError } {
     if args.len() != 9 || args[0] != "solve" {
         fail .BadArgs
@@ -195,17 +212,55 @@ pub fn parse_solve_args(args: [str]) -> SolveConfig fails { KernelError } {
     if z_dim > std.sys.MAX_FILE_LEN / plane_size {
         fail .BadArgs
     }
-    let method = if method_str == "selective" {
-        SolveMethod.Selective
-    } else if method_str == "adaptive" {
-        SolveMethod.Adaptive
-    } else if method_str == "recompute" {
-        SolveMethod.Recompute
-    } else if method_str == "all-runs" {
-        SolveMethod.AllRuns
-    } else {
+    let method = parse_solve_method(method_str)?
+    SolveConfig {
+        input_path: input_path.clone()
+        z_dim: z_dim
+        y_dim: y_dim
+        x_dim: x_dim
+        output_path: output_path.clone()
+        workers: workers
+        depth: depth
+        method: method
+    }
+}
+
+pub fn parse_solve_bit_args(args: [str]) -> SolveConfig fails { KernelError } {
+    if args.len() != 9 || args[0] != "solve-bit" {
         fail .BadArgs
     }
+    let input_path = args[1]
+    let z_dim = parse_positive_u64(args[2])?
+    let y_dim = parse_positive_u32(args[3])?
+    let x_dim = parse_positive_u32(args[4])?
+    let output_path = args[5]
+    let workers = parse_positive_u64(args[6])?
+    if workers == 0 || workers > MAX_WORKERS {
+        fail .BadArgs
+    }
+    let depth = parse_positive_u64(args[7])?
+    let method_str = args[8]
+    if input_path.is_empty() || output_path.is_empty() {
+        fail .BadArgs
+    }
+    if x_dim > MAX_SLAB_BYTES - 63 {
+        fail .BadArgs
+    }
+    let w_words = (x_dim + 63) / BITS_PER_WORD
+    let row_bits = w_words * BITS_PER_WORD
+    if row_bits > MAX_SLAB_BYTES / y_dim {
+        fail .BadArgs
+    }
+    let plane_bits = y_dim * row_bits
+    let max_slab_z = if depth < z_dim { depth } else { z_dim }
+    if max_slab_z > MAX_SLAB_BYTES / plane_bits {
+        fail .BadArgs
+    }
+    let plane_bytes = y_dim * w_words * BYTES_PER_WORD
+    if z_dim > std.sys.MAX_FILE_LEN / plane_bytes {
+        fail .BadArgs
+    }
+    let method = parse_solve_method(method_str)?
     SolveConfig {
         input_path: input_path.clone()
         z_dim: z_dim
