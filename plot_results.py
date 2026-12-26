@@ -33,11 +33,11 @@ FULL_BEREA_PHASES_MS = {
 
 # Historical pre-hillclimb vs post-hillclimb medians from .audit/decision.tsv.
 HILLCLIMB_SNAPSHOT = [
-    ("Fontainebleau\n(Py->Blood CLI)", 71.0, 15.24),
-    ("Berea128\n(Py->Blood CLI)", 281.0, 40.71),
-    ("Fragmented\n(Py->Blood CLI)", 23.0, 3.57),
-    ("Berea 537M\n(Old Metal->Slab Metal)", 4535.0, 1570.3),
-    ("Berea 537M\n(Old Metal->Blood Native)", 4535.0, 338.9),
+    ("Fontainebleau\n(Py->Blood 1-bit)", 71.0, 4.20),
+    ("Berea128\n(Py->Blood 1-bit)", 281.0, 11.04),
+    ("Berea128\n(Py->Metal H6 1-bit)", 281.0, 8.06),
+    ("Berea 537M\n(Old Metal->Blood 1-bit)", 4535.0, 87.52),
+    ("Berea 537M\n(Old Metal->Metal H6 GPU)", 4535.0, 60.73),
 ]
 
 

@@ -25,6 +25,18 @@ SAMPLES = {
 ROOT = Path(__file__).resolve().parent
 
 
+def pack_bitfile(raw, dst: Path):
+    z, _, x = raw.shape
+    w = (x + 63) // 64
+    pad = w * 64 - x
+    with dst.open("wb") as out:
+        for z0 in range(0, z, 64):
+            chunk = np.asarray(raw[z0 : z0 + 64], dtype=np.uint8)
+            if pad:
+                chunk = np.pad(chunk, ((0, 0), (0, 0), (0, pad)))
+            np.packbits(chunk, axis=2, bitorder="little").view("<u8").tofile(out)
+
+
 def prepare(name):
     data = ROOT / "data"
     data.mkdir(exist_ok=True)
@@ -49,12 +61,18 @@ def prepare(name):
     raw = np.memmap(path, dtype=np.uint8, mode="r", shape=shape)
     if name == "font":
         raw[102:198, 96:192, 96:192].tofile(data / "Fontainebleau.raw")
+        pack_bitfile(raw, data / "font.bit")
 
-        fragmented = np.random.default_rng(449).random((96, 96, 96)) < 0.315
-        fragmented.astype(np.uint8).tofile(data / "random.raw")
+        fragmented = (np.random.default_rng(449).random((96, 96, 96)) < 0.315).astype(
+            np.uint8
+        )
+        fragmented.tofile(data / "random.raw")
+        pack_bitfile(fragmented, data / "random.bit")
     else:
         raw[448:576].tofile(data / "Berea128.raw")
         raw[464:560, 314:410, 314:410].tofile(data / "Berea96.raw")
+        pack_bitfile(raw[448:576], data / "Berea128.bit")
+        pack_bitfile(raw, data / "berea.bit")
         # Same workload per worker. Only the number of slabs changes.
         for workers in [1, 2, 4]:
             with (data / f"weak{workers}.raw").open("wb") as out:

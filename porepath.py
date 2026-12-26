@@ -61,11 +61,12 @@ def reference(file, shape, output):
     }
 
 
-def _run_blood_native(file, shape, target, depth, workers, mode):
+def _run_blood_native(file, shape, target, depth, workers, mode, bitpacked=False):
     z, y, x = shape
+    subcmd = "solve-bit" if bitpacked else "solve"
     cmd = [
         str(ROOT / "pore-kernel"),
-        "solve",
+        subcmd,
         str(file),
         str(z),
         str(y),
@@ -78,7 +79,7 @@ def _run_blood_native(file, shape, target, depth, workers, mode):
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         raise ValueError(
-            proc.stderr.strip() or f"pore-kernel solve failed ({proc.returncode})"
+            proc.stderr.strip() or f"pore-kernel {subcmd} failed ({proc.returncode})"
         )
     data = json.loads(proc.stdout.strip().splitlines()[-1])
     data.pop("seconds", None)
@@ -97,20 +98,30 @@ def _format_metal_stats(fg, sp, slabs, depth, gpu_ms, read_ms, write_ms):
     }
 
 
-def _run_metal(file, shape, target, depth=0):
+def _run_metal(file, shape, target, depth=0, bitpacked=False):
     z, y, x = shape
     lib = load_metal_lib()
     if lib is not None:
         st = PoreMetalStats()
-        rc = lib.pore_metal_solve(
-            str(file).encode("utf-8"),
-            z,
-            y,
-            x,
-            str(target).encode("utf-8"),
-            depth,
-            ctypes.byref(st),
-        )
+        if bitpacked:
+            rc = lib.pore_metal_solve_bit(
+                str(file).encode("utf-8"),
+                z,
+                y,
+                x,
+                str(target).encode("utf-8"),
+                ctypes.byref(st),
+            )
+        else:
+            rc = lib.pore_metal_solve(
+                str(file).encode("utf-8"),
+                z,
+                y,
+                x,
+                str(target).encode("utf-8"),
+                depth,
+                ctypes.byref(st),
+            )
         check_metal_rc(lib, rc)
         return _format_metal_stats(
             st.foreground,
@@ -121,16 +132,11 @@ def _run_metal(file, shape, target, depth=0):
             st.read_ms,
             st.write_ms,
         )
-    cmd = [
-        str(ROOT / "metal/pore-metal"),
-        str(file),
-        str(z),
-        str(y),
-        str(x),
-        str(target),
-        "--json",
-    ]
-    if depth > 0:
+    cmd = [str(ROOT / "metal/pore-metal")]
+    if bitpacked:
+        cmd.append("--bitpacked")
+    cmd.extend([str(file), str(z), str(y), str(x), str(target), "--json"])
+    if depth > 0 and not bitpacked:
         cmd.extend(["--depth", str(depth)])
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
@@ -149,19 +155,47 @@ def _run_metal(file, shape, target, depth=0):
     )
 
 
-def run(file, shape, folder, method="selective", workers=2, depth=32):
-    if min(*shape, workers, depth) < 1 or math.prod(shape) != file.stat().st_size:
-        raise ValueError("Expected positive dimensions and one byte per voxel")
+def bitpacked_byte_size(shape):
+    z, y, x = shape
+    return z * y * ((x + 63) // 64) * 8
+
+
+def run(file, shape, folder, method="selective", workers=2, depth=32, bitpacked=False):
+    expected_bytes = bitpacked_byte_size(shape) if bitpacked else math.prod(shape)
+    if min(*shape, workers, depth) < 1 or expected_bytes != file.stat().st_size:
+        raise ValueError(
+            "Expected positive dimensions and matching input byte length"
+        )
+    out_name = "volume.span.bit" if bitpacked else "volume.bin"
     folder.mkdir(exist_ok=True, parents=True)
     if any(
         (folder / name).resolve() == file.resolve()
-        for name in ("volume.bin", "result.json")
+        for name in (out_name, "result.json")
     ):
         raise ValueError("Select an output folder distinct from the input")
     with tempfile.TemporaryDirectory(dir=folder) as tmp:
-        target = Path(tmp) / "volume.bin"
+        target = Path(tmp) / out_name
         start = time.perf_counter()
-        if method == "reference":
+        if bitpacked:
+            if method == "metal":
+                stats = _run_metal(file, shape, target, depth=0, bitpacked=True)
+                reported_depth = stats.pop("metal_depth", None)
+            elif method in BLOOD_NATIVE_METHODS:
+                stats = _run_blood_native(
+                    file,
+                    shape,
+                    target,
+                    depth,
+                    workers,
+                    BLOOD_NATIVE_METHODS[method],
+                    bitpacked=True,
+                )
+                reported_depth = depth
+            else:
+                raise ValueError(
+                    "--bitpacked supports blood-native, adaptive, recompute, and metal"
+                )
+        elif method == "reference":
             stats = reference(file, shape, target)
             reported_depth = None
         elif method == "metal":
@@ -179,20 +213,21 @@ def run(file, shape, folder, method="selective", workers=2, depth=32):
             stats = analyze(file, shape, target, depth, workers, method)
             reported_depth = depth
         elapsed = time.perf_counter() - start
-        if target.stat().st_size != math.prod(shape):
+        if target.stat().st_size != expected_bytes:
             raise RuntimeError("Incomplete classification")
         result = dict(
             name=file.stem,
             shape=list(shape),
             seconds=elapsed,
             method=method,
+            bitpacked=bitpacked,
             workers=1 if method in SINGLE_WORKER_METHODS else workers,
             depth=reported_depth,
             **stats,
         )
         info = Path(tmp) / "result.json"
         info.write_text(json.dumps(result, indent=2) + "\n")
-        target.replace(folder / "volume.bin")
+        target.replace(folder / out_name)
         info.replace(folder / "result.json")
         return result
 
@@ -205,11 +240,24 @@ if __name__ == "__main__":
     cli.add_argument("--depth", type=int, default=32)
     cli.add_argument("--workers", type=int, default=2)
     cli.add_argument("--method", choices=ALL_METHODS, default="selective")
+    cli.add_argument(
+        "--bitpacked",
+        action="store_true",
+        help="Read 64-bit row-aligned 1-bit input and write 1-bit spanning output",
+    )
     cfg = cli.parse_args()
     try:
         print(
             json.dumps(
-                run(cfg.input, cfg.shape, cfg.out, cfg.method, cfg.workers, cfg.depth)
+                run(
+                    cfg.input,
+                    cfg.shape,
+                    cfg.out,
+                    cfg.method,
+                    cfg.workers,
+                    cfg.depth,
+                    bitpacked=cfg.bitpacked,
+                )
             )
         )
     except (ValueError, OSError, RuntimeError, subprocess.CalledProcessError) as exc:

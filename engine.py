@@ -97,6 +97,24 @@ def load_metal_lib():
             ctypes.POINTER(PoreMetalStats),
         ]
         lib.pore_metal_solve_buffer.restype = ctypes.c_int32
+        lib.pore_metal_solve_bit.argtypes = [
+            ctypes.c_char_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_char_p,
+            ctypes.POINTER(PoreMetalStats),
+        ]
+        lib.pore_metal_solve_bit.restype = ctypes.c_int32
+        lib.pore_metal_solve_bit_buffer.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.POINTER(PoreMetalStats),
+        ]
+        lib.pore_metal_solve_bit_buffer.restype = ctypes.c_int32
         lib.pore_metal_label_slab.argtypes = [
             ctypes.c_void_p,
             ctypes.c_uint32,

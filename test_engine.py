@@ -132,3 +132,39 @@ def test_hybrid_rejects_short_file(tmp_path):
     path.write_bytes(bytes([1, 0]))
     with pytest.raises(ValueError, match="byte per voxel"):
         analyze_hybrid(path, (2, 2, 2), tmp_path / "out.bin", depth=1, workers=1)
+
+
+@pytest.mark.parametrize("method", ["blood-native", "adaptive", "recompute", "metal"])
+def test_bitpacked_parity(method, tmp_path):
+    _require_metal(method)
+    from samples import pack_bitfile
+
+    bit_in = tmp_path / "input.bit"
+    for i, mask in enumerate(cases()):
+        pack_bitfile(mask, bit_in)
+        expected = oracle(mask)
+        depths = [3] if method == "metal" else [1, 3, 64]
+        for depth in depths:
+            result = run(
+                bit_in,
+                mask.shape,
+                tmp_path,
+                method,
+                workers=3,
+                depth=depth,
+                bitpacked=True,
+            )
+            z, y, x = mask.shape
+            w = (x + 63) // 64
+            span_words = np.fromfile(tmp_path / "volume.span.bit", dtype="<u8")
+            span_bits = np.unpackbits(
+                span_words.view(np.uint8).reshape(z, y, w * 8),
+                axis=2,
+                bitorder="little",
+            )[:, :, :x]
+            actual = mask + span_bits
+            np.testing.assert_array_equal(
+                actual, expected, err_msg=f"bitpacked {method} case {i}, {depth=}"
+            )
+            assert result["spanning"] == np.count_nonzero(expected == 2)
+            assert result["foreground"] == mask.sum()
