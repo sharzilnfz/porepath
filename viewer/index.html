@@ -12,7 +12,7 @@
     <header class="topbar">
       <div class="brand">
         <div class="brand-mark" aria-hidden="true">
-          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8">
+          <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8">
             <path d="M12 2L20.5 7V17L12 22L3.5 17V7L12 2Z" stroke="var(--accent-teal)" />
             <path d="M12 22V12M12 12L20.5 7M12 12L3.5 7" stroke="var(--accent-teal)" stroke-opacity="0.6" />
             <circle cx="12" cy="12" r="2.2" fill="var(--accent-amber)" stroke="none" />
@@ -25,6 +25,7 @@
       </div>
 
       <div class="dataset-strip" id="datasetStrip" aria-live="polite">
+        <div class="preset-bar" id="presetBar" role="group" aria-label="Dataset Presets" hidden></div>
         <span class="status-pill" id="statusPill" data-state="idle">
           <span class="status-dot"></span>
           <span id="statusText">Initializing…</span>
@@ -38,17 +39,27 @@
       </div>
 
       <div class="topbar-actions">
-        <button type="button" class="btn btn-ghost" id="btnReloadServer" title="Fetch /result.json and /volume.bin from server">
-          <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8">
+        <button type="button" class="btn btn-ghost" id="btnBenchmarks" title="Open scaling &amp; memory benchmarks (B)">
+          <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8">
+            <path d="M4 16V10M10 16V4M16 16V7" stroke-linecap="round" />
+          </svg>
+          <span>Benchmarks</span>
+        </button>
+        <button type="button" class="btn btn-live" id="btnLiveRun" title="Execute Porepath live on the host" hidden>
+          <span class="live-dot" aria-hidden="true"></span>
+          <span>Run Live</span>
+        </button>
+        <button type="button" class="btn btn-ghost" id="btnReloadServer" title="Fetch ./result.json and ./volume.bin from server">
+          <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8">
             <path d="M16.5 10a6.5 6.5 0 1 1-1.65-4.33M16.5 3.5v3.25h-3.25" stroke-linecap="round" stroke-linejoin="round" />
           </svg>
           <span>Reload</span>
         </button>
         <label class="btn btn-primary" for="localFileInput" title="Load a local result.json + volume.bin pair">
-          <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8">
+          <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8">
             <path d="M10 13V4m0 0L6.5 7.5M10 4l3.5 3.5M3.5 13.5v1.75A1.25 1.25 0 0 0 4.75 16.5h10.5a1.25 1.25 0 0 0 1.25-1.25V13.5" stroke-linecap="round" stroke-linejoin="round" />
           </svg>
-          <span>Load Local Pair</span>
+          <span>Load Pair</span>
           <input id="localFileInput" type="file" multiple accept=".json,.bin,application/json,application/octet-stream" hidden />
         </label>
       </div>
@@ -68,13 +79,19 @@
       <section class="viewport-pane" aria-label="3D Volume Viewport">
         <canvas id="glCanvas"></canvas>
 
+        <!-- Visible Toast Banner (works even when a dataset is already loaded) -->
+        <div class="toast-banner" id="pendingToast" role="status" aria-live="polite" hidden>
+          <span class="toast-text" id="pendingToastText"></span>
+          <button type="button" class="toast-close" id="btnDismissToast" aria-label="Dismiss">&times;</button>
+        </div>
+
         <!-- Empty / Error State Overlay -->
         <div class="viewport-empty" id="viewportEmpty" hidden>
           <div class="empty-card">
             <div class="empty-badge" id="emptyBadge">Awaiting Data</div>
             <h2 id="emptyTitle">No Volume Loaded</h2>
             <p id="emptyMessage">
-              Serve <code>/result.json</code> and <code>/volume.bin</code> from the HTTP server, or load a local pair from disk.
+              Serve <code>./result.json</code> and <code>./volume.bin</code> from the HTTP server, or load a local pair from disk.
             </p>
             <div class="empty-actions">
               <button type="button" class="btn btn-primary" id="btnEmptyLoad">Choose Local Files…</button>
@@ -84,7 +101,7 @@
           </div>
         </div>
 
-        <!-- Floating Top-Left: Render Mode & Pore Class Filter -->
+        <!-- Floating Top-Left: Render Mode, Pore Class Filter & Preview Badge -->
         <div class="hud hud-top-left" id="hudControls">
           <div class="segmented" role="group" aria-label="3D Render Mode">
             <button type="button" class="seg-btn active" data-render-mode="surface">Voxel Mesh</button>
@@ -100,10 +117,12 @@
               <span class="swatch swatch-amber"></span>Other
             </button>
           </div>
+
+          <div class="preview-pill mono" id="previewBadge" hidden>3D preview 2&times; &middot; 2D full-res</div>
         </div>
 
         <!-- Floating Top-Right: Camera Presets & Overlays -->
-        <div class="hud hud-top-right">
+        <div class="hud hud-top-right" id="hudRight">
           <div class="camera-bar" role="group" aria-label="Camera Presets">
             <button type="button" class="hud-btn" data-cam="iso" title="Isometric view (1)">3D</button>
             <button type="button" class="hud-btn" data-cam="front" title="Front (+Z) view (2)">Front</button>
@@ -113,6 +132,7 @@
           </div>
           <div class="camera-bar">
             <button type="button" class="hud-btn active" id="btnToggleBox" title="Toggle bounding box">Box</button>
+            <button type="button" class="hud-btn" id="btnToggleSlabs" title="Toggle parallel Z-slab seam planes (S)">Slabs</button>
             <button type="button" class="hud-btn active" id="btnToggleSlicePlane" title="Show active 2D slice plane in 3D">3D Slice</button>
           </div>
         </div>
@@ -124,7 +144,7 @@
             <span class="legend-item"><span class="swatch swatch-amber"></span>Other pores (1)</span>
             <span class="legend-item"><span class="swatch swatch-rock"></span>Rock (0)</span>
           </div>
-          <div class="hint-text">Drag: Orbit &middot; Shift+Drag: Pan &middot; Scroll: Zoom</div>
+          <div class="hint-text">Drag: Orbit &middot; Shift+Drag: Pan &middot; Scroll: Zoom &middot; S: Slabs &middot; B: Benchmarks</div>
         </div>
 
         <!-- Floating Bottom-Right: Live Telemetry -->
@@ -142,7 +162,7 @@
             <span class="panel-tag mono" id="statPercolates">—</span>
           </div>
 
-          <p class="explain">Teal pores belong to a network that reaches both Z faces. Amber pores miss one or both faces.</p>
+          <p class="explain">Teal pores belong to a network reaching both Z faces. Amber pores miss one or both faces.</p>
           <div class="kpi-grid">
             <div class="kpi">
               <span class="kpi-label">Total Porosity</span>
@@ -185,14 +205,38 @@
             <div class="meta-row"><dt>Grid Shape (Z&times;Y&times;X)</dt><dd class="mono" id="tblShape">—</dd></div>
             <div class="meta-row"><dt>Total Voxels</dt><dd class="mono" id="tblTotalVoxels">—</dd></div>
             <div class="meta-row"><dt>Method</dt><dd class="mono" id="tblMethod">—</dd></div>
-            <div class="meta-row"><dt>Parallel Workers</dt><dd class="mono" id="tblWorkers">—</dd></div>
-            <div class="meta-row" id="payloadRow" hidden><dt>Retained labels</dt><dd class="mono" id="payloadSize"></dd></div>
-            <div class="meta-row" id="correctionRow" hidden><dt>Voxels corrected</dt><dd class="mono" id="corrections"></dd></div>
+            <div class="meta-row"><dt>Compute</dt><dd class="mono" id="tblWorkers">—</dd></div>
           </dl>
           <div class="data-warning" id="dataWarning" hidden></div>
         </section>
 
-        <!-- Section 2: 2D Orthogonal Slice View -->
+        <!-- Section 2: Parallel Decomposition Telemetry -->
+        <section class="panel-card" id="parallelCard">
+          <div class="panel-header">
+            <h2>Parallel Decomposition</h2>
+            <span class="panel-tag mono" id="parallelSummaryTag">—</span>
+          </div>
+
+          <dl class="meta-table meta-table-plain">
+            <div class="meta-row" id="rowSlabDecomp"><dt>Slabs &times; Depth</dt><dd class="mono" id="hpcSlabsDepth">—</dd></div>
+            <div class="meta-row" id="rowComponents" hidden><dt>Local &rarr; Global</dt><dd class="mono" id="hpcComponents">—</dd></div>
+            <div class="meta-row" id="rowRuns" hidden><dt>Run Count</dt><dd class="mono" id="hpcRuns">—</dd></div>
+            <div class="meta-row" id="rowRetained" hidden><dt>Retained Labels</dt><dd class="mono" id="hpcRetained">—</dd></div>
+            <div class="meta-row" id="rowCorrected" hidden><dt>Voxels Corrected</dt><dd class="mono" id="hpcCorrected">—</dd></div>
+            <div class="meta-row" id="rowAdaptive" hidden><dt>Adaptive Recompute</dt><dd class="mono" id="hpcAdaptive">—</dd></div>
+          </dl>
+
+          <div class="phase-timing" id="phaseTimingWrap" hidden>
+            <div class="phase-header">
+              <span>Phase Timing</span>
+              <span class="mono" id="phaseTotalLabel">—</span>
+            </div>
+            <div class="phase-bar" id="phaseTimingBar" aria-label="Execution phase breakdown"></div>
+            <div class="phase-legend mono" id="phaseTimingLegend"></div>
+          </div>
+        </section>
+
+        <!-- Section 3: 2D Orthogonal Slice View -->
         <section class="panel-card">
           <div class="panel-header">
             <h2>2D Orthogonal Slice</h2>
@@ -228,14 +272,14 @@
           <!-- Per-slice profile sparkline computed from volume.bin -->
           <div class="profile-wrap">
             <div class="profile-header">
-              <span>Axis Pore Profile</span>
+              <span>Axis Pore Profile <span class="profile-tip">(click/drag)</span></span>
               <span class="mono" id="profileAxisLabel">Along Z</span>
             </div>
-            <canvas id="profileCanvas" width="320" height="58"></canvas>
+            <canvas id="profileCanvas" width="320" height="54"></canvas>
           </div>
         </section>
 
-        <!-- Section 3: 3D Clipping & Appearance -->
+        <!-- Section 4: 3D Clipping & Appearance -->
         <section class="panel-card">
           <div class="panel-header">
             <h2>3D Clipping &amp; Shading</h2>
@@ -295,6 +339,139 @@
         </section>
       </aside>
     </main>
+  </div>
+
+  <!-- Benchmarks & Scaling Modal -->
+  <div class="modal-backdrop" id="benchmarksModal" role="dialog" aria-modal="true" aria-labelledby="benchModalTitle" hidden>
+    <div class="modal-dialog modal-wide">
+      <div class="modal-header">
+        <div class="modal-title-group">
+          <h2 id="benchModalTitle">Benchmarks &amp; Parallel Scaling</h2>
+          <span class="verified-badge mono" id="benchVerifiedBadge">Loading CSV data…</span>
+        </div>
+        <button type="button" class="icon-btn modal-close" id="btnCloseBenchmarks" aria-label="Close benchmarks">&times;</button>
+      </div>
+      <div class="modal-body" id="benchModalBody">
+        <div class="bench-grid" id="benchGrid">
+          <!-- Panel 1: Retained Label Storage -->
+          <section class="bench-card">
+            <div class="bench-card-head">
+              <div>
+                <h3>1. Retained Label Storage</h3>
+                <p class="bench-sub">Inter-pass payload across connected sandstone vs fragmented control</p>
+              </div>
+              <div class="segmented segmented-sm" role="group" aria-label="Storage scale">
+                <button type="button" class="seg-btn active" data-storage-scale="log">Log</button>
+                <button type="button" class="seg-btn" data-storage-scale="linear">Linear</button>
+              </div>
+            </div>
+            <div class="svg-host" id="svgStorage"></div>
+          </section>
+
+          <!-- Panel 2: Runtime & Peak RSS -->
+          <section class="bench-card">
+            <div class="bench-card-head">
+              <div>
+                <h3>2. Runtime &amp; Peak RSS by Method</h3>
+                <p class="bench-sub" id="perfSubtitle">Median of 5 trials with [min..max] whiskers</p>
+              </div>
+              <div class="bench-controls">
+                <div class="segmented segmented-sm" id="perfDatasetTabs" role="group" aria-label="Benchmark volume"></div>
+                <div class="segmented segmented-sm" role="group" aria-label="Metric">
+                  <button type="button" class="seg-btn active" data-perf-metric="seconds">Time</button>
+                  <button type="button" class="seg-btn" data-perf-metric="rss">RSS</button>
+                </div>
+              </div>
+            </div>
+            <div class="svg-host" id="svgPerf"></div>
+            <p class="bench-note" id="perfCaveat" hidden>Note: RSS samples host CPU process tree; private GPU allocations are excluded.</p>
+          </section>
+
+          <!-- Panel 3: Strong & Weak Scaling -->
+          <section class="bench-card">
+            <div class="bench-card-head">
+              <div>
+                <h3>3. Strong &amp; Weak Parallel Scaling</h3>
+                <p class="bench-sub">Left: Fontainebleau 1&ndash;8w speedup vs ideal &middot; Right: fixed 32&times;724&sup2; slab/worker</p>
+              </div>
+            </div>
+            <div class="svg-host" id="svgScaling"></div>
+          </section>
+
+          <!-- Panel 4: Exactness & Headline Matrix -->
+          <section class="bench-card">
+            <div class="bench-card-head">
+              <div>
+                <h3>4. Exactness &amp; Verification Matrix</h3>
+                <p class="bench-sub">Bit-identical SHA-256 verification across every benchmark configuration</p>
+              </div>
+            </div>
+            <div class="bench-matrix" id="benchExactnessBody"></div>
+          </section>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Optional Live Execution Drawer (revealed only when serve_live.py is active) -->
+  <div class="modal-backdrop" id="liveModal" role="dialog" aria-modal="true" aria-labelledby="liveModalTitle" hidden>
+    <div class="modal-dialog modal-medium">
+      <div class="modal-header">
+        <div class="modal-title-group">
+          <h2 id="liveModalTitle">Run Porepath Live</h2>
+          <span class="verified-badge mono">Host Bridge Active</span>
+        </div>
+        <button type="button" class="icon-btn modal-close" id="btnCloseLive" aria-label="Close live runner">&times;</button>
+      </div>
+      <div class="modal-body">
+        <form class="live-form" id="liveForm">
+          <label class="field">
+            <span>Dataset</span>
+            <select id="liveDataset"></select>
+          </label>
+          <label class="field">
+            <span>Method</span>
+            <select id="liveMethod"></select>
+          </label>
+          <label class="field">
+            <span>Workers</span>
+            <select id="liveWorkers">
+              <option value="1">1 worker</option>
+              <option value="2">2 workers</option>
+              <option value="4" selected>4 workers</option>
+              <option value="8">8 workers</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Slab Depth (Z)</span>
+            <input type="number" id="liveDepth" min="1" max="300" step="1" value="24" />
+          </label>
+          <div class="live-submit-row">
+            <button type="submit" class="btn btn-primary" id="btnExecuteLive">Execute &amp; Load into 3D</button>
+            <span class="live-status mono" id="liveStatusMsg">Ready</span>
+          </div>
+        </form>
+
+        <div class="live-table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Dataset</th>
+                <th>Method</th>
+                <th>W / D</th>
+                <th>Time</th>
+                <th>Retained</th>
+                <th>SHA-256</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody id="liveHistoryBody">
+              <tr class="empty-row"><td colspan="7">No live runs executed in this session yet.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
   </div>
 
   <script type="module" src="js/app.js"></script>

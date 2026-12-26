@@ -1,9 +1,13 @@
 /**
- * Porepath data loader, binary parser, and real statistics engine.
+ * Porepath data loader, binary parser, preset/benchmark loader, and statistics engine.
  * Contract:
- *   GET /result.json -> { shape:[z,y,x], foreground, spanning, seconds, workers, method, name }
- *   GET /volume.bin  -> raw Uint8Array in C-order [z][y][x]: 0=rock, 1=isolated, 2=spanning
+ *   GET ./result.json -> { shape:[z,y,x], foreground, spanning, seconds, workers, method, name, ... }
+ *   GET ./volume.bin  -> raw Uint8Array in C-order [z][y][x]: 0=rock, 1=isolated, 2=spanning
  */
+
+function optNum(v) {
+  return typeof v === 'number' && Number.isFinite(v) ? v : null;
+}
 
 export function validateResult(raw) {
   if (!raw || typeof raw !== 'object') {
@@ -31,8 +35,6 @@ export function validateResult(raw) {
   }
 
   return {
-    retainedBytes: raw.retained_run_bytes,
-    corrected: raw.corrected_voxels,
     shape: [shape[0], shape[1], shape[2]],
     foreground: Math.round(foreground),
     spanning: Math.round(spanning),
@@ -40,6 +42,19 @@ export function validateResult(raw) {
     workers: Math.round(workers),
     method: typeof method === 'string' && method.trim() ? method.trim() : 'unknown',
     name: typeof name === 'string' && name.trim() ? name.trim() : 'unnamed',
+    depth: optNum(raw.depth),
+    slabs: optNum(raw.slabs),
+    runs: optNum(raw.runs),
+    localComponents: optNum(raw.local_components),
+    spanningNetworks: optNum(raw.spanning_networks),
+    retainedBytes: optNum(raw.retained_run_bytes),
+    corrected: optNum(raw.corrected_voxels),
+    scanS: optNum(raw.scan_s),
+    stitchS: optNum(raw.stitch_s),
+    resolveS: optNum(raw.resolve_s),
+    renderS: optNum(raw.render_s),
+    writeS: optNum(raw.write_s),
+    adaptiveRecomputeSlabs: optNum(raw.adaptive_recompute_slabs),
   };
 }
 
@@ -151,22 +166,24 @@ export function buildDataset(rawResult, arrayBuffer, sourceLabel = 'server') {
   };
 }
 
-export async function fetchServerDataset() {
-  if (globalThis.porepathData) {
-    const bytes = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
-    const {metadata, payload} = globalThis.porepathData;
-    return buildDataset(JSON.parse(new TextDecoder().decode(bytes(metadata))), bytes(payload).buffer, 'embedded');
-  }
+function decodeBase64Bytes(s) {
+  const bin = atob(s);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+export async function fetchDatasetFromUrls(resultUrl, volumeUrl, sourceLabel = 'server') {
   const [resJson, resBin] = await Promise.all([
-    fetch('/result.json', { cache: 'no-store' }),
-    fetch('/volume.bin', { cache: 'no-store' }),
+    fetch(resultUrl, { cache: 'no-store' }),
+    fetch(volumeUrl, { cache: 'no-store' }),
   ]);
 
   if (!resJson.ok) {
-    throw new Error(`GET /result.json failed (${resJson.status} ${resJson.statusText}).`);
+    throw new Error(`GET ${resultUrl} failed (${resJson.status} ${resJson.statusText}).`);
   }
   if (!resBin.ok) {
-    throw new Error(`GET /volume.bin failed (${resBin.status} ${resBin.statusText}).`);
+    throw new Error(`GET ${volumeUrl} failed (${resBin.status} ${resBin.statusText}).`);
   }
 
   const [rawResult, arrayBuffer] = await Promise.all([
@@ -174,7 +191,65 @@ export async function fetchServerDataset() {
     resBin.arrayBuffer(),
   ]);
 
-  return buildDataset(rawResult, arrayBuffer, 'server');
+  return buildDataset(rawResult, arrayBuffer, sourceLabel);
+}
+
+export async function fetchServerDataset() {
+  if (globalThis.porepathData) {
+    const { metadata, payload } = globalThis.porepathData;
+    const rawResult = JSON.parse(new TextDecoder().decode(decodeBase64Bytes(metadata)));
+    return buildDataset(rawResult, decodeBase64Bytes(payload).buffer, 'embedded');
+  }
+  return fetchDatasetFromUrls('./result.json', './volume.bin', 'server');
+}
+
+export async function fetchPresetManifest() {
+  if (Array.isArray(globalThis.porepathPresets)) {
+    return globalThis.porepathPresets;
+  }
+  if (window.location.protocol === 'file:') {
+    return [];
+  }
+  try {
+    const res = await fetch('./presets.json', { cache: 'no-store' });
+    if (!res.ok) return [];
+    const data = await res.json();
+    return Array.isArray(data?.presets) ? data.presets : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function loadPresetDataset(preset) {
+  if (preset && (preset.usePrimaryData || preset.id === 'primary') && globalThis.porepathData) {
+    const { metadata, payload } = globalThis.porepathData;
+    const rawResult = JSON.parse(new TextDecoder().decode(decodeBase64Bytes(metadata)));
+    return buildDataset(rawResult, decodeBase64Bytes(payload).buffer, 'embedded');
+  }
+  if (preset && preset.metadata && preset.payload) {
+    const rawResult = JSON.parse(new TextDecoder().decode(decodeBase64Bytes(preset.metadata)));
+    return buildDataset(rawResult, decodeBase64Bytes(preset.payload).buffer, 'embedded');
+  }
+  if (preset && preset.result && preset.volume) {
+    return fetchDatasetFromUrls(preset.result, preset.volume, 'preset');
+  }
+  throw new Error('Preset is missing dataset payload or URLs.');
+}
+
+export async function fetchBenchmarks() {
+  if (globalThis.porepathBenchmarks) {
+    return globalThis.porepathBenchmarks;
+  }
+  if (window.location.protocol === 'file:') {
+    return null;
+  }
+  try {
+    const res = await fetch('./benchmarks.json', { cache: 'no-store' });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
 }
 
 export function fmtInt(n) {
@@ -197,4 +272,11 @@ export function fmtThroughput(vps) {
   if (vps >= 1e6) return `${(vps / 1e6).toFixed(2)} Mvox/s`;
   if (vps >= 1e3) return `${(vps / 1e3).toFixed(1)} kvox/s`;
   return `${vps.toFixed(0)} vox/s`;
+}
+
+export function fmtBytes(bytes) {
+  if (!Number.isFinite(bytes) || bytes < 0) return '—';
+  if (bytes < 1024) return `${Math.round(bytes).toLocaleString()} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
 }

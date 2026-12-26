@@ -1,18 +1,26 @@
 /**
  * 2D Orthogonal Slice Canvas & Per-Slice Pore Profile Renderer.
- * Renders exact voxel classes from volume.bin (0=rock, 1=isolated, 2=spanning)
- * with hover coordinate readout and an axis porosity/percolation profile chart.
+ * Renders exact full-resolution voxel classes from volume.bin (0=rock, 1=isolated, 2=spanning)
+ * with undistorted dynamic aspect ratio, hover coordinate readout, pore-filter-synced
+ * sparkline with dashed parallel slab boundaries, and click/drag-to-scrub navigation.
  */
+
+import { WORKER_PALETTE } from './mesh.js';
 
 const CLASS_NAMES = ['Rock (0)', 'Non-spanning pore (1)', 'Spanning Pore (2)'];
 
+const SLAB_TICK_COLORS = WORKER_PALETTE.map(
+  ([r, g, b]) => `rgba(${Math.round(r * 255)}, ${Math.round(g * 255)}, ${Math.round(b * 255)}, 0.72)`
+);
+
 export class SliceViewer2D {
-  constructor(sliceCanvas, profileCanvas, hoverEl) {
+  constructor(sliceCanvas, profileCanvas, hoverEl, onScrub = null) {
     this.sliceCanvas = sliceCanvas;
     this.sliceCtx = sliceCanvas.getContext('2d');
     this.profileCanvas = profileCanvas;
     this.profileCtx = profileCanvas.getContext('2d');
     this.hoverEl = hoverEl;
+    this.onScrub = onScrub;
 
     this.dataset = null;
     this.axis = 'z';
@@ -22,6 +30,7 @@ export class SliceViewer2D {
     this.sliceH = 1;
 
     this._bindHover();
+    this._bindProfileScrub();
   }
 
   setDataset(dataset) {
@@ -100,13 +109,21 @@ export class SliceViewer2D {
       this.sliceCanvas.height = h;
     }
 
+    // Preserve exact physical aspect ratio for non-cubic volumes (e.g. Berea128 724×128)
+    const maxBoxW = 264;
+    const maxBoxH = 216;
+    const fitScale = Math.min(maxBoxW / w, maxBoxH / h);
+    const displayW = Math.max(36, Math.round(w * fitScale));
+    this.sliceCanvas.style.aspectRatio = `${w} / ${h}`;
+    this.sliceCanvas.style.width = `${displayW}px`;
+    this.sliceCanvas.style.height = 'auto';
+
     const img = this.sliceCtx.createImageData(w, h);
     const data = img.data;
     const showSpan = this.filter === 'both' || this.filter === 'spanning';
     const showIso = this.filter === 'both' || this.filter === 'isolated';
 
     let ptr = 0;
-    // Render row 0 at bottom (mathematical Y/Z up) by flipping row index on canvas
     for (let row = h - 1; row >= 0; row--) {
       for (let col = 0; col < w; col++) {
         let v = 0;
@@ -119,7 +136,6 @@ export class SliceViewer2D {
         } else if (v === 1 && showIso) {
           data[ptr++] = 245; data[ptr++] = 158; data[ptr++] = 11;  data[ptr++] = 255;
         } else if (v === 2 || v === 1) {
-          // Dimmed ghost when filtered out so structure remains legible
           data[ptr++] = 24;  data[ptr++] = 38;  data[ptr++] = 58;  data[ptr++] = 255;
         } else {
           data[ptr++] = 11;  data[ptr++] = 18;  data[ptr++] = 32;  data[ptr++] = 255;
@@ -134,7 +150,7 @@ export class SliceViewer2D {
     const canvas = this.profileCanvas;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const cssW = canvas.clientWidth || 300;
-    const cssH = canvas.clientHeight || 58;
+    const cssH = canvas.clientHeight || 54;
     const w = Math.max(1, Math.floor(cssW * dpr));
     const h = Math.max(1, Math.floor(cssH * dpr));
     if (canvas.width !== w || canvas.height !== h) {
@@ -147,10 +163,13 @@ export class SliceViewer2D {
     const len = prof.spanning.length;
     if (len === 0) return;
 
-    let maxTotal = 1;
+    const showSpan = this.filter === 'both' || this.filter === 'spanning';
+    const showIso = this.filter === 'both' || this.filter === 'isolated';
+
+    let maxVisible = 1;
     for (let i = 0; i < len; i++) {
-      const tot = prof.spanning[i] + prof.isolated[i];
-      if (tot > maxTotal) maxTotal = tot;
+      const val = (showSpan ? prof.spanning[i] : 0) + (showIso ? prof.isolated[i] : 0);
+      if (val > maxVisible) maxVisible = val;
     }
 
     const padX = 4 * dpr;
@@ -159,53 +178,87 @@ export class SliceViewer2D {
     const plotH = h - padY * 2;
     const stepX = len > 1 ? plotW / (len - 1) : plotW;
 
-    // Stacked area: isolated (amber) on top of spanning (teal)
-    // 1. Total pore area (amber)
-    ctx.beginPath();
-    ctx.moveTo(padX, padY + plotH);
-    for (let i = 0; i < len; i++) {
-      const x = padX + i * stepX;
-      const tot = (prof.spanning[i] + prof.isolated[i]) / maxTotal;
-      ctx.lineTo(x, padY + plotH * (1 - tot));
-    }
-    ctx.lineTo(padX + (len - 1) * stepX, padY + plotH);
-    ctx.closePath();
-    ctx.fillStyle = 'rgba(245, 158, 11, 0.28)';
-    ctx.fill();
+    // 1. Isolated pore layer (stacked on top of spanning when 'both', or standalone when 'isolated')
+    if (showIso) {
+      ctx.beginPath();
+      ctx.moveTo(padX, padY + plotH);
+      for (let i = 0; i < len; i++) {
+        const x = padX + i * stepX;
+        const val = ((showSpan ? prof.spanning[i] : 0) + prof.isolated[i]) / maxVisible;
+        ctx.lineTo(x, padY + plotH * (1 - val));
+      }
+      ctx.lineTo(padX + (len - 1) * stepX, padY + plotH);
+      ctx.closePath();
+      ctx.fillStyle = showSpan ? 'rgba(245, 158, 11, 0.28)' : 'rgba(245, 158, 11, 0.36)';
+      ctx.fill();
 
-    // 2. Spanning pore area (teal)
-    ctx.beginPath();
-    ctx.moveTo(padX, padY + plotH);
-    for (let i = 0; i < len; i++) {
-      const x = padX + i * stepX;
-      const sp = prof.spanning[i] / maxTotal;
-      ctx.lineTo(x, padY + plotH * (1 - sp));
+      if (!showSpan) {
+        ctx.beginPath();
+        for (let i = 0; i < len; i++) {
+          const x = padX + i * stepX;
+          const y = padY + plotH * (1 - prof.isolated[i] / maxVisible);
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        }
+        ctx.strokeStyle = '#f59e0b';
+        ctx.lineWidth = 1.4 * dpr;
+        ctx.stroke();
+      }
     }
-    ctx.lineTo(padX + (len - 1) * stepX, padY + plotH);
-    ctx.closePath();
-    ctx.fillStyle = 'rgba(45, 212, 191, 0.42)';
-    ctx.fill();
 
-    // Spanning top stroke
-    ctx.beginPath();
-    for (let i = 0; i < len; i++) {
-      const x = padX + i * stepX;
-      const sp = prof.spanning[i] / maxTotal;
-      const y = padY + plotH * (1 - sp);
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
+    // 2. Spanning pore layer
+    if (showSpan) {
+      ctx.beginPath();
+      ctx.moveTo(padX, padY + plotH);
+      for (let i = 0; i < len; i++) {
+        const x = padX + i * stepX;
+        const sp = prof.spanning[i] / maxVisible;
+        ctx.lineTo(x, padY + plotH * (1 - sp));
+      }
+      ctx.lineTo(padX + (len - 1) * stepX, padY + plotH);
+      ctx.closePath();
+      ctx.fillStyle = 'rgba(45, 212, 191, 0.42)';
+      ctx.fill();
+
+      ctx.beginPath();
+      for (let i = 0; i < len; i++) {
+        const x = padX + i * stepX;
+        const y = padY + plotH * (1 - prof.spanning[i] / maxVisible);
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.strokeStyle = '#2dd4bf';
+      ctx.lineWidth = 1.4 * dpr;
+      ctx.stroke();
     }
-    ctx.strokeStyle = '#2dd4bf';
-    ctx.lineWidth = 1.4 * dpr;
-    ctx.stroke();
 
-    // Active slice cursor line
+    // 3. Dashed parallel Z-slab boundary ticks along Z axis
+    const { depth, slabs, workers } = this.dataset.meta;
+    if (this.axis === 'z' && depth > 0 && slabs > 1) {
+      const workerCount = Math.max(1, workers || 1);
+      ctx.save();
+      ctx.setLineDash([3 * dpr, 3 * dpr]);
+      ctx.lineWidth = 1.1 * dpr;
+      for (let k = 1; k < slabs; k++) {
+        const zBoundary = k * depth;
+        if (zBoundary >= len) break;
+        const bx = padX + zBoundary * stepX;
+        ctx.beginPath();
+        ctx.moveTo(bx, 2 * dpr);
+        ctx.lineTo(bx, h - 2 * dpr);
+        ctx.strokeStyle = SLAB_TICK_COLORS[(k % workerCount) % SLAB_TICK_COLORS.length];
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // 4. Active slice cursor line
     const cx = padX + this.index * stepX;
     ctx.beginPath();
     ctx.moveTo(cx, 0);
     ctx.lineTo(cx, h);
-    ctx.strokeStyle = 'rgba(230, 237, 247, 0.85)';
-    ctx.lineWidth = 1.2 * dpr;
+    ctx.strokeStyle = 'rgba(230, 237, 247, 0.88)';
+    ctx.lineWidth = 1.3 * dpr;
     ctx.stroke();
   }
 
@@ -232,5 +285,39 @@ export class SliceViewer2D {
     this.sliceCanvas.addEventListener('pointerleave', () => {
       if (this.hoverEl) this.hoverEl.textContent = 'Hover slice to inspect voxel';
     });
+  }
+
+  _bindProfileScrub() {
+    let scrubbing = false;
+    const scrubAt = (clientX) => {
+      if (!this.dataset) return;
+      const len = this.getAxisLength();
+      if (len <= 1) return;
+      const rect = this.profileCanvas.getBoundingClientRect();
+      const pad = 4;
+      const plotW = Math.max(1, rect.width - pad * 2);
+      const ratio = Math.max(0, Math.min(1, (clientX - rect.left - pad) / plotW));
+      const idx = Math.round(ratio * (len - 1));
+      if (idx !== this.index) {
+        this.setIndex(idx);
+        if (this.onScrub) this.onScrub(idx);
+      }
+    };
+
+    this.profileCanvas.addEventListener('pointerdown', (e) => {
+      if (!this.dataset) return;
+      this.profileCanvas.setPointerCapture(e.pointerId);
+      scrubbing = true;
+      scrubAt(e.clientX);
+    });
+
+    this.profileCanvas.addEventListener('pointermove', (e) => {
+      if (!scrubbing) return;
+      scrubAt(e.clientX);
+    });
+
+    const endScrub = () => { scrubbing = false; };
+    this.profileCanvas.addEventListener('pointerup', endScrub);
+    this.profileCanvas.addEventListener('pointercancel', endScrub);
   }
 }
