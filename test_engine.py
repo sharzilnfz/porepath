@@ -86,3 +86,13 @@ def test_nonbinary_rejected(method, tmp_path):
     with pytest.raises((ValueError, subprocess.CalledProcessError)):
         run(file, (2, 1, 2), tmp_path, method, depth=1)
     assert not (tmp_path / "volume.bin").exists()
+
+
+def test_truncated_during_reconstruction(tmp_path):
+    from engine import Slab, render
+
+    path = tmp_path / "truncated.raw"
+    path.write_bytes(bytes([1]))
+    slab = Slab(0, 2, 1, 1, np.empty((0, 3), np.uint32))
+    with pytest.raises(ValueError, match="changed"):
+        render(path, slab, np.array([False, True]))

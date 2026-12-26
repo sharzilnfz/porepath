@@ -177,7 +177,7 @@ def main(argv: list[str] | None = None) -> int:
         "--methods",
         nargs="+",
         choices=ALL_METHODS,
-        default=["selective", "packed-all", "all-runs", "reference", "metal"],
+        default=["selective", "packed-all", "compressed", "reference"],
     )
     ap.add_argument("--csv", type=Path, default=Path("out/bench.csv"))
     ap.add_argument("--seed", type=int, default=0)

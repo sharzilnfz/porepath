@@ -68,7 +68,7 @@ def run(file, shape, folder, method="selective", workers=2, depth=32):
             workers=workers
             if method in ("selective", "packed-all", "all-runs", "compressed")
             else 1,
-            depth=depth,
+            depth=None if method in ("reference", "metal") else depth,
             **stats,
         )
         info = Path(tmp) / "result.json"

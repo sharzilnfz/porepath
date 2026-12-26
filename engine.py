@@ -118,6 +118,8 @@ def render(file, slab, accepted):
     with open(file, "rb") as f:
         f.seek(slab.start)
         out = np.fromfile(f, dtype=np.uint8, count=slab.size)
+        if out.size != slab.size:
+            raise ValueError("Input changed during reconstruction")
     keep = bool(accepted[slab.dominant])
     if keep:
         out *= 2
