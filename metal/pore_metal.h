@@ -62,6 +62,33 @@ int32_t pore_metal_solve_buffer(
 );
 
 /*
+ * Solve bit-packed 1-bit file-to-file on the persistent Apple Metal GPU context.
+ *   Input layout:  Z * Y * ((X + 63) / 64) little-endian uint64_t words.
+ *   Output layout: same (Z, Y, W) layout; bit = 1 iff voxel belongs to a spanning pore network.
+ *   out_stats:     optional (may be NULL).
+ */
+int32_t pore_metal_solve_bit(
+    const char* input_path,
+    uint32_t Z,
+    uint32_t Y,
+    uint32_t X,
+    const char* output_path,
+    PoreMetalStats* out_stats
+);
+
+/*
+ * Solve in-memory bit-packed uint64_t buffer -> uint64_t buffer on the persistent Metal context.
+ */
+int32_t pore_metal_solve_bit_buffer(
+    const uint64_t* input_u64,
+    uint32_t Z,
+    uint32_t Y,
+    uint32_t X,
+    uint64_t* output_u64,
+    PoreMetalStats* out_stats
+);
+
+/*
  * Label a single Z-slab (slab_z, Y, X) on the Metal GPU for hybrid CPU+GPU slab scheduling.
  *
  * Writes 1-based compact boundary component IDs (0 = rock) into top_face_out[Y*X]

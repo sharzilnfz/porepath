@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import json
 import os
 import subprocess
@@ -16,6 +17,8 @@ from pathlib import Path
 import numpy as np
 
 METAL_DIR = Path(__file__).resolve().parent.parent
+REPO_ROOT = METAL_DIR.parent
+DATA_DIR = REPO_ROOT / "data"
 BINARY = METAL_DIR / "pore-metal"
 DYLIB = METAL_DIR / "libpore_metal.dylib"
 
@@ -68,6 +71,26 @@ def load_dylib() -> ctypes.CDLL:
         ctypes.POINTER(PoreMetalStats),
     ]
     lib.pore_metal_solve_buffer.restype = ctypes.c_int32
+
+    lib.pore_metal_solve_bit.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_char_p,
+        ctypes.POINTER(PoreMetalStats),
+    ]
+    lib.pore_metal_solve_bit.restype = ctypes.c_int32
+
+    lib.pore_metal_solve_bit_buffer.argtypes = [
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(PoreMetalStats),
+    ]
+    lib.pore_metal_solve_bit_buffer.restype = ctypes.c_int32
 
     lib.pore_metal_label_slab.argtypes = [
         ctypes.POINTER(ctypes.c_uint8),
@@ -670,6 +693,306 @@ def test_c_abi_dylib() -> None:
     print("  PASS  pore_metal_label_slab + pore_metal_classify_slab hybrid scheduling")
 
 
+def pack_bits_u64(vol: np.ndarray, *, dirty_pad: bool = False) -> np.ndarray:
+    """Pack (Z, Y, X) bool/uint8 volume into little-endian uint64 words (Z, Y, W64)."""
+    assert vol.ndim == 3
+    Z, Y, X = vol.shape
+    w64 = (X + 63) // 64
+    padded_x = w64 * 64
+    if padded_x == X:
+        bits_u8 = (vol != 0).astype(np.uint8)
+    else:
+        bits_u8 = np.zeros((Z, Y, padded_x), dtype=np.uint8)
+        bits_u8[:, :, :X] = vol != 0
+        if dirty_pad:
+            bits_u8[:, :, X:] = 1
+    packed = np.packbits(bits_u8, axis=2, bitorder="little")
+    return np.ascontiguousarray(packed).view(np.uint64).reshape((Z, Y, w64))
+
+
+def unpack_bits_u64(words: np.ndarray, X: int) -> np.ndarray:
+    """Unpack (Z, Y, W64) little-endian uint64 words into (Z, Y, X) uint8 {0,1}."""
+    Z, Y, w64 = words.shape
+    raw = np.ascontiguousarray(words, dtype=np.uint64).view(np.uint8).reshape((Z, Y, w64 * 8))
+    unpacked = np.unpackbits(raw, axis=2, bitorder="little")
+    return unpacked[:, :, :X]
+
+
+def assert_zero_padding_bits(words: np.ndarray, X: int, label: str) -> None:
+    """Verify all padding bits (>= X % 64) in tail uint64 words are zero."""
+    rem = X & 63
+    if rem == 0:
+        return
+    pad_mask = np.uint64(~((1 << rem) - 1) & 0xFFFFFFFFFFFFFFFF)
+    tail = words[:, :, -1]
+    assert np.all((tail & pad_mask) == 0), f"[{label}] Non-zero padding bits in tail u64!"
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while chunk := f.read(4 * 1024 * 1024):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def run_metal_bit(
+    words: np.ndarray,
+    X: int,
+    *,
+    as_json: bool = True,
+    extra_env: dict[str, str] | None = None,
+) -> tuple[np.ndarray, dict | None]:
+    assert words.dtype == np.uint64 and words.ndim == 3
+    Z, Y, w64 = words.shape
+    with tempfile.TemporaryDirectory() as tmp:
+        in_path = Path(tmp) / "input.bit"
+        out_path = Path(tmp) / "output.bit"
+        np.ascontiguousarray(words).tofile(in_path)
+        env = os.environ.copy()
+        if extra_env:
+            env.update(extra_env)
+        cmd = [str(BINARY), "--bitpacked", str(in_path), str(Z), str(Y), str(X), str(out_path)]
+        if as_json:
+            cmd.append("--json")
+        proc = subprocess.run(cmd, check=False, capture_output=True, text=True, env=env)
+        if proc.returncode != 0:
+            raise AssertionError(
+                f"pore-metal --bitpacked failed (rc={proc.returncode}):\nstdout={proc.stdout}\nstderr={proc.stderr}"
+            )
+        out_words = np.fromfile(out_path, dtype=np.uint64)
+        assert out_words.size == Z * Y * w64
+        meta = json.loads(proc.stdout) if as_json else None
+        return out_words.reshape((Z, Y, w64)), meta
+
+
+def test_h6_bitpacked_exact() -> None:
+    print("Running H6-BUF 1-bit CLI + C-ABI exact oracle & hardening tests...")
+    lib = load_dylib()
+    assert lib.pore_metal_init() == 0
+
+    rng = np.random.default_rng(2026)
+    zz, yy, xx = np.indices((13, 19, 37))
+    v_diag = np.zeros((8, 8, 8), dtype=np.uint8)
+    for i in range(8):
+        v_diag[i, i, 0] = 1
+        v_diag[i, i, i] = 1
+
+    cases: list[tuple[str, np.ndarray]] = [
+        ("1x1x1_rock", np.zeros((1, 1, 1), dtype=np.uint8)),
+        ("1x1x1_pore", np.ones((1, 1, 1), dtype=np.uint8)),
+        ("z1_slice", (rng.random((1, 17, 19)) < 0.4).astype(np.uint8)),
+        ("prime_13x17x19", (rng.random((13, 17, 19)) < 0.34).astype(np.uint8)),
+        ("prime_29x7x11", (rng.random((29, 7, 11)) < 0.42).astype(np.uint8)),
+        ("prime_17x19x37", (rng.random((17, 19, 37)) < 0.33).astype(np.uint8)),
+        ("x_exact64", (rng.random((9, 11, 64)) < 0.35).astype(np.uint8)),
+        ("x_65_tail1", (rng.random((9, 11, 65)) < 0.35).astype(np.uint8)),
+        ("x_127_tail63", (rng.random((7, 9, 127)) < 0.35).astype(np.uint8)),
+        ("3d_checkerboard_13x19x37", ((zz + yy + xx) & 1).astype(np.uint8)),
+        ("diagonal_not_connected", v_diag),
+        ("winding_snake", make_winding_snake()),
+        ("multitile_snake_13x19x67", make_multitile_snake()),
+        ("all_rock_9x9x9", np.zeros((9, 9, 9), dtype=np.uint8)),
+        ("all_pore_9x9x9", np.ones((9, 9, 9), dtype=np.uint8)),
+    ]
+
+    for name, vol in cases:
+        Z, Y, X = vol.shape
+        expected_u8 = reference_spanning_pores(vol)
+        expected_span = (expected_u8 == 2).astype(np.uint8)
+        exp_fg = int(np.count_nonzero(vol))
+        exp_sp = int(np.count_nonzero(expected_span))
+
+        # Dirty padding bits in tail u64 must be masked off on read and zeroed on write
+        words_dirty = pack_bits_u64(vol, dirty_pad=True)
+
+        # 1. CLI --bitpacked (also force extraCap=0 on prime_13x17x19 and checkerboard to exercise overflow realloc)
+        extra_env = {"PORE_METAL_H6_EXTRA_CAP": "0"} if name in ("prime_13x17x19", "3d_checkerboard_13x19x37") else None
+        out_cli, meta = run_metal_bit(words_dirty, X, as_json=True, extra_env=extra_env)
+        assert_zero_padding_bits(out_cli, X, f"cli:{name}")
+        assert np.array_equal(unpack_bits_u64(out_cli, X), expected_span), f"CLI bit mismatch on {name}"
+        assert meta is not None and meta["foreground"] == exp_fg and meta["spanning"] == exp_sp
+
+        # 2. C-ABI pore_metal_solve_bit (file-to-file)
+        with tempfile.TemporaryDirectory() as tmp:
+            in_p = Path(tmp) / "in.bit"
+            out_p = Path(tmp) / "out.bit"
+            words_dirty.tofile(in_p)
+            st = PoreMetalStats()
+            rc = lib.pore_metal_solve_bit(str(in_p).encode(), Z, Y, X, str(out_p).encode(), ctypes.byref(st))
+            assert rc == 0, f"pore_metal_solve_bit failed on {name}: {lib.pore_metal_last_error()}"
+            out_file = np.fromfile(out_p, dtype=np.uint64).reshape(words_dirty.shape)
+            assert_zero_padding_bits(out_file, X, f"cabi_file:{name}")
+            assert np.array_equal(out_file, out_cli)
+            assert st.foreground == exp_fg and st.spanning == exp_sp
+
+        # 3. C-ABI pore_metal_solve_bit_buffer (in-memory)
+        out_buf = np.full_like(words_dirty, np.uint64(0xFFFFFFFFFFFFFFFF))
+        st = PoreMetalStats()
+        rc = lib.pore_metal_solve_bit_buffer(
+            words_dirty.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)),
+            Z, Y, X,
+            out_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)),
+            ctypes.byref(st),
+        )
+        assert rc == 0, f"pore_metal_solve_bit_buffer failed on {name}: {lib.pore_metal_last_error()}"
+        assert_zero_padding_bits(out_buf, X, f"cabi_buf:{name}")
+        assert np.array_equal(out_buf, out_cli)
+        assert st.foreground == exp_fg and st.spanning == exp_sp
+
+        # 4. H6-BUF u8 mode parity (forced via PORE_METAL_H6_U8=1)
+        out_h6_u8, _, meta_u8 = run_metal(vol, as_json=True, extra_env={"PORE_METAL_H6_U8": "1"})
+        assert np.array_equal(out_h6_u8, expected_u8), f"H6-U8 mismatch on {name}"
+        assert meta_u8 is not None and meta_u8["foreground"] == exp_fg and meta_u8["spanning"] == exp_sp
+
+    # H6-U8 non-binary rejection check
+    with tempfile.TemporaryDirectory() as tmp:
+        bad = np.zeros((9, 11, 13), dtype=np.uint8)
+        bad[4, 5, 6] = 2
+        bad_in = Path(tmp) / "bad.raw"
+        bad_out = Path(tmp) / "bad.bin"
+        bad.tofile(bad_in)
+        env = os.environ.copy()
+        env["PORE_METAL_H6_U8"] = "1"
+        p = subprocess.run(
+            [str(BINARY), str(bad_in), "9", "11", "13", str(bad_out)],
+            check=False, env=env, capture_output=True, text=True,
+        )
+        assert p.returncode != 0 and "binary" in p.stderr.lower() and not bad_out.exists()
+
+    # Same-file rejection & CLI error checks for --bitpacked + pore_metal_solve_bit
+    with tempfile.TemporaryDirectory() as tmp:
+        sample = pack_bits_u64(make_winding_snake())
+        in_p = Path(tmp) / "same.bit"
+        sample.tofile(in_p)
+        orig = in_p.read_bytes()
+        sym_p = Path(tmp) / "same_sym.bit"
+        sym_p.symlink_to(in_p)
+        hard_p = Path(tmp) / "same_hard.bit"
+        os.link(in_p, hard_p)
+
+        for target in (in_p, sym_p, hard_p):
+            p = subprocess.run(
+                [str(BINARY), "--bitpacked", str(in_p), "12", "12", "12", str(target)],
+                check=False, capture_output=True, text=True,
+            )
+            assert p.returncode != 0 and "distinct" in p.stderr.lower()
+            assert in_p.read_bytes() == orig
+
+            rc = lib.pore_metal_solve_bit(str(in_p).encode(), 12, 12, 12, str(target).encode(), None)
+            assert rc == 1 and "distinct" in lib.pore_metal_last_error().decode().lower()
+            assert in_p.read_bytes() == orig
+
+        # --depth is rejected with --bitpacked
+        p_depth = subprocess.run(
+            [str(BINARY), "--bitpacked", str(in_p), "12", "12", "12", str(Path(tmp) / "o.bit"), "--depth", "4"],
+            check=False, capture_output=True, text=True,
+        )
+        assert p_depth.returncode != 0 and "--depth" in p_depth.stderr
+
+        # Wrong file size rejected
+        p_size = subprocess.run(
+            [str(BINARY), "--bitpacked", str(in_p), "12", "12", "128", str(Path(tmp) / "o.bit")],
+            check=False, capture_output=True, text=True,
+        )
+        assert p_size.returncode != 0 and "does not match" in p_size.stderr
+
+    # NULL pointer rejection on C-ABI bit APIs
+    assert lib.pore_metal_solve_bit(None, 4, 4, 4, b"/tmp/x.bit", None) == 1
+    assert lib.pore_metal_solve_bit_buffer(None, 4, 4, 4, None, None) == 1
+    print("  PASS  H6-BUF 1-bit CLI/C-ABI/H6-U8 edge cases, dirty padding, overflow realloc, same-file guard")
+
+
+def test_h6_real_datasets_sha256() -> None:
+    """Verify SHA-256 parity across --bitpacked, pore_metal_solve_bit, and u8 solver on real datasets."""
+    datasets = [
+        ("random", (96, 96, 96), True),
+        ("font", (300, 288, 288), True),
+        ("Berea128", (128, 724, 724), True),
+        ("berea", (1024, 724, 724), False),
+    ]
+    available = [d for d in datasets if (DATA_DIR / f"{d[0]}.bit").is_file() and (DATA_DIR / f"{d[0]}.raw").is_file()]
+    if not available:
+        print("  SKIP  real dataset SHA-256 parity (data/*.bit not present)")
+        return
+
+    print("Running real-dataset SHA-256 parity tests (random, font, Berea128, berea)...")
+    lib = load_dylib()
+    with tempfile.TemporaryDirectory() as tmp:
+        for name, (Z, Y, X), check_u8_pack in available:
+            bit_in = DATA_DIR / f"{name}.bit"
+            raw_in = DATA_DIR / f"{name}.raw"
+            out_bit_cli = Path(tmp) / f"{name}_cli.bit"
+            out_bit_cabi = Path(tmp) / f"{name}_cabi.bit"
+
+            # Force overflow realloc explicitly on random.bit (39.5% multi-comp blocks)
+            env = os.environ.copy()
+            if name == "random":
+                env["PORE_METAL_H6_EXTRA_CAP"] = "16"
+            proc = subprocess.run(
+                [str(BINARY), "--bitpacked", str(bit_in), str(Z), str(Y), str(X), str(out_bit_cli), "--json"],
+                check=True, capture_output=True, text=True, env=env,
+            )
+            meta_cli = json.loads(proc.stdout)
+            h_cli = sha256_file(out_bit_cli)
+
+            st_bit = PoreMetalStats()
+            rc = lib.pore_metal_solve_bit(str(bit_in).encode(), Z, Y, X, str(out_bit_cabi).encode(), ctypes.byref(st_bit))
+            assert rc == 0, f"solve_bit failed on {name}: {lib.pore_metal_last_error()}"
+            h_cabi = sha256_file(out_bit_cabi)
+            assert h_cli == h_cabi
+            assert st_bit.foreground == meta_cli["foreground"] and st_bit.spanning == meta_cli["spanning"]
+
+            if check_u8_pack:
+                # Compare against legacy u8 solver output packed to 1-bit (exact ground truth)
+                out_u8 = Path(tmp) / f"{name}_leg.u8"
+                env_leg = os.environ.copy()
+                env_leg["PORE_METAL_H6_U8"] = "0"
+                proc_u8 = subprocess.run(
+                    [str(BINARY), str(raw_in), str(Z), str(Y), str(X), str(out_u8), "--json"],
+                    check=True, capture_output=True, text=True, env=env_leg,
+                )
+                meta_u8 = json.loads(proc_u8.stdout)
+                u8_arr = np.fromfile(out_u8, dtype=np.uint8).reshape((Z, Y, X))
+                packed_ref = pack_bits_u64((u8_arr == 2).astype(np.uint8))
+                ref_path = Path(tmp) / f"{name}_ref.bit"
+                packed_ref.tofile(ref_path)
+                h_ref = sha256_file(ref_path)
+                assert h_cli == h_ref, f"SHA-256 mismatch vs u8 reference on {name}: {h_cli} != {h_ref}"
+                assert meta_cli["foreground"] == meta_u8["foreground"]
+                assert meta_cli["spanning"] == meta_u8["spanning"]
+
+                # Also verify H6-U8 matches legacy u8 byte-for-byte
+                out_h6_u8 = Path(tmp) / f"{name}_h6.u8"
+                env_h6 = os.environ.copy()
+                env_h6["PORE_METAL_H6_U8"] = "1"
+                subprocess.run(
+                    [str(BINARY), str(raw_in), str(Z), str(Y), str(X), str(out_h6_u8)],
+                    check=True, capture_output=True, text=True, env=env_h6,
+                )
+                assert sha256_file(out_h6_u8) == sha256_file(out_u8), f"H6-U8 != legacy u8 on {name}"
+            else:
+                # 537M berea: verify exact known counts + chunk-by-chunk parity against u8 solver
+                assert meta_cli["foreground"] == 112101129
+                assert meta_cli["spanning"] == 110333645
+                out_u8 = Path(tmp) / f"{name}_h6.u8"
+                st_u8 = PoreMetalStats()
+                rc = lib.pore_metal_solve(str(raw_in).encode(), Z, Y, X, str(out_u8).encode(), 0, ctypes.byref(st_u8))
+                assert rc == 0
+                assert st_u8.foreground == meta_cli["foreground"] and st_u8.spanning == meta_cli["spanning"]
+                # Verify chunk-by-chunk bit parity between berea H6-U8 output and berea.bit output!
+                w64 = (X + 63) // 64
+                bit_mm = np.memmap(out_bit_cli, dtype=np.uint64, mode="r", shape=(Z, Y, w64))
+                u8_mm = np.memmap(out_u8, dtype=np.uint8, mode="r", shape=(Z, Y, X))
+                for z0 in range(0, Z, 64):
+                    z1 = min(Z, z0 + 64)
+                    expected_chunk = pack_bits_u64((u8_mm[z0:z1] == 2).astype(np.uint8))
+                    assert np.array_equal(bit_mm[z0:z1], expected_chunk), f"berea bit vs u8 mismatch in z={z0}..{z1}"
+                del bit_mm, u8_mm
+
+            print(f"  PASS  {name} {Z}x{Y}x{X} sha256={h_cli[:16]} fg={meta_cli['foreground']} sp={meta_cli['spanning']}")
+
+
 def test_large_benchmarks() -> None:
     print("Running larger volume GPU tests on Apple M1...")
     rng = np.random.default_rng(123)
@@ -706,6 +1029,8 @@ def main() -> int:
     test_slabbed_mode()
     test_cli_and_gpu_validation()
     test_c_abi_dylib()
+    test_h6_bitpacked_exact()
+    test_h6_real_datasets_sha256()
     test_large_benchmarks()
     dt = time.perf_counter() - t0
     print(f"\nAll Metal tests passed in {dt:.2f}s.")

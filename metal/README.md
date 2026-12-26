@@ -1,6 +1,6 @@
 # `pore-metal` — Native Apple Metal Compute Engine
 
-Swift + Apple Metal GPU backend for exact 6-connected 3D spanning-pore detection. Supports both whole-volume and bounded-RAM slabbed out-of-core execution, `MTLBinaryArchive` runtime pipeline caching (requiring only macOS Command Line Tools `swiftc`, no Xcode `metallib` toolchain), and a persistent C-ABI shared library (`libpore_metal.dylib`) for zero-startup Python integration and hybrid CPU + GPU slab scheduling.
+Swift + Apple Metal GPU backend for exact 6-connected 3D spanning-pore detection. Supports both native 1-bit bit-packed (`H6-BUF`) and `uint8` volumes (whole-volume and bounded-RAM slabbed out-of-core), `MTLBinaryArchive` runtime pipeline caching (requiring only macOS Command Line Tools `swiftc`, no Xcode `metallib` toolchain), and a persistent C-ABI shared library (`libpore_metal.dylib`).
 
 ## Build & Test
 
@@ -8,22 +8,33 @@ From the `porepath/` repository root:
 
 ```sh
 make -C metal        # builds ./metal/pore-metal and ./metal/libpore_metal.dylib
-make -C metal test   # runs correctness, slabbed, C-ABI, and GPU stress tests via uv
+make -C metal test   # runs correctness, H6-BUF, slabbed, C-ABI, and GPU stress tests via uv
 make -C metal clean  # removes ./metal/pore-metal and ./metal/libpore_metal.dylib
 ```
 
 ## CLI
 
 ```sh
-./metal/pore-metal INPUT.raw Z Y X OUTPUT.bin [--depth D] [--json]
+./metal/pore-metal [--bitpacked] INPUT Z Y X OUTPUT [--depth D] [--json]
 ```
 
-- **Input (`INPUT.raw`)**: `Z * Y * X` raw `uint8` bytes in C order `(z, y, x)` (`x` fastest). `0` = solid rock, `1` = pore. Validated on the GPU during Pass 1 (`v > 1` fails with non-zero exit status without writing output).
+### `uint8` Mode (default)
+
+- **Input (`INPUT.raw`)**: `Z * Y * X` raw `uint8` bytes in C order `(z, y, x)` (`x` fastest). `0` = solid rock, `1` = pore. Validated on the GPU (`v > 1` fails with non-zero exit status without writing output).
 - **Output (`OUTPUT.bin`)**: same layout and size (`uint8` bytes):
   - `0` — solid rock
   - `1` — pore not belonging to any spanning component
   - `2` — pore belonging to any 6-connected component touching both `z = 0` and `z = Z - 1` (including dead-end side branches)
-- **`--depth D`**: Optional slab depth `D` for out-of-core slabbed execution. When omitted (or `0`), whole-volume mode runs if `parentBuffer` fits within the device working-set budget (`min(maxBufferLength, max(256 MiB, recommendedMaxWorkingSetSize / 4))` and `<= 2^32 - 2` voxels); larger volumes automatically switch to slabbed mode targeting ~128 MiB `parentBuffer` (e.g., `D = 64` on `1024 x 724 x 724` Berea).
+- **`--depth D`**: Optional slab depth `D` for out-of-core slabbed execution. When omitted (`0`), volumes `>= 2M` voxels that fit in GPU working-set budget run whole-volume `H6-BUF` (streaming `u8` pack and double-buffered async `u8` classify/write when `Z*Y*X > 128 MiB`, keeping RAM bounded on 537M-voxel `berea.raw`). Smaller volumes use the `32x8x4` voxel-UF solver; volumes exceeding the H6 budget automatically fall back to slabbed out-of-core mode.
+
+### Native 1-Bit Mode (`--bitpacked`)
+
+- **Input (`INPUT.bit`)**: `Z * Y * W64` little-endian `uint64` words (`W64 = (X + 63) / 64`), bit `x & 63` in word `x >> 6` = `1` for pore, `0` for rock. Tail padding bits (`x >= X`) are masked off on read.
+- **Output (`OUTPUT.bit`)**: same layout and size; bit = `1` iff the voxel belongs to a spanning pore network, `0` otherwise. Tail padding bits (`x >= X`) are guaranteed `0`.
+- `--depth` is not supported with `--bitpacked` (`H6-BUF` solves whole-volume in a single pass up to 30-bit block indices).
+
+### Options & Environment
+
 - **`--json`**: Emits one JSON object to `stdout` with GPU-computed counts and timings:
   ```json
   {
@@ -32,56 +43,63 @@ make -C metal clean  # removes ./metal/pore-metal and ./metal/libpore_metal.dyli
     "foreground": 3650119,
     "spanning": 3641318,
     "compile_ms": 2.610,
-    "read_ms": 0.180,
-    "gpu_ms": 23.840,
-    "write_ms": 19.450,
+    "read_ms": 0.042,
+    "gpu_ms": 5.110,
+    "write_ms": 0.390,
     "slabs": 1,
     "depth": 300
   }
   ```
-- Set `PORE_METAL_TIMING=1` to print per-phase timings to `stderr`.
-- Set `PORE_METAL_CACHE_DIR` to override the `MTLBinaryArchive` disk cache location (defaults to `~/.cache/porepath/`, falling back to `/tmp/porepath_cache_<uid>/` and silently continuing if unwritable).
+- `PORE_METAL_TIMING=1` prints per-phase timings to `stderr`.
+- `PORE_METAL_H6_PROFILE=1` profiles individual `H6-BUF` passes to `stderr`.
+- `PORE_METAL_H6_U8=0|1` overrides automatic `H6-BUF` selection for `uint8` mode (`--depth 0`).
+- `PORE_METAL_CACHE_DIR` overrides the `MTLBinaryArchive` disk cache location (defaults to `~/.cache/porepath/`, falling back to `/tmp/porepath_cache_<uid>/`).
 
-## GPU Algorithm
+## GPU Algorithms
 
-All kernels use native 3D/2D grids with zero integer divisions and zero 32-bit stride-wrap loops:
+### Exact 6-Connected Hybrid `2x2x2` Block Union-Find (`H6-BUF`)
 
-1. **`tile_label`**: Each `(32, 8, 1)` threadgroup processes a `32 x 8 x 4` tile in 4 KB shared memory:
-   - Fused binary validation (`v > 1`) via `simd_any`.
-   - Branchless 32-lane `simd_ballot` X-run coalescing (`runStart = 32 - clz((~mask) & ((1 << lx) - 1))`) with zero atomics.
-   - Pure-rock tile early exit via race-free shared reduction.
-   - `-Y` and `-Z` shared-memory union-find deduplicated to one union per overlap run (`overlap & ~(overlap << 1)`).
-   - Local flatten + single coalesced global `parent[]` write for pore voxels only (skips ~80%+ solid-rock DRAM writes).
-2. **`stitch_y`, `stitch_z`, `stitch_x`** (concurrent compute encoder): Volume-guarded boundary-only global union-find across tile seams with `simd_shuffle_up` `(rootA, rootB)` pair deduplication.
-3. **`mark_faces`** (whole-volume) / **`extract_faces`** (slabbed): Resolves canonical roots on `z = 0` and `z = Z - 1` faces. `mark_faces` guards `atomic_fetch_or` with a non-atomic bit test.
-4. **`classify_output`**: Fused flatten-free classification (eliminates a full-volume `flatten_labels` pass) with volume guard, 1-entry register cache, convergent root path compression, and `simd_sum` + threadgroup reduction into 64-bit `(foreground, spanning)` GPU atomics.
+Compresses the 3D voxel grid by 8x into `2x2x2` blocks (`BZ x BY x BX`) while preserving exact 6-connectivity:
 
-### Slabbed Out-of-Core Mode
+- **Single-component blocks (`k == 1`, >99.7% of pore blocks in real rock)** occupy one slot in `ufParent[b]` (`bit 31 == 0`).
+- **Multi-component blocks (`k >= 2`, up to 4 components in a `2x2x2` cube)** store `0x80000000 | slot` in `ufParent[b]` and allocate `k` nodes in `ufParent[numBlocks + ...]`, recording `b` in a sparse `multiBlocks[]` list. If the initial `extraCap` overflows (e.g. percolation-threshold `random.bit` with 39.5% multi-comp blocks), `H6Engine` retries once with exact `extraCount`.
+- All passes run inside one blit encoder + one serial compute encoder (eliminating inter-encoder drains):
+  1. **`h6_tile_label`**: `32x8x2` block tiles (`64x16x4` voxels) in 2.6 KB shared memory with `simd_ballot` X-run coalescing, bitwise overlap-run dedup for `-Y`/`-Z` shared-memory union-find, local flatten, and SIMD-batched recording of canonical `tileRoots[]`.
+  2. **`h6_stitch_y`, `h6_stitch_z`, `h6_stitch_x`, `h6_stitch_multi`**: Seam-only global union-find for `k == 1` boundaries with `simd_shuffle_up` pair dedup, followed by sparse exact 6-neighbor face stitching for `multiBlocks[]`.
+  3. **`h6_mark_faces` + `h6_mark_tile_roots`**: Marks `z = 0` and `z = Z - 1` roots in 2-bit `flags[]`, then populates a 1-bit SLC-cached `spanBits[]` bitset (8.4 MiB on 537M `berea.bit`) for all spanning `tileRoots[]`.
+  4. **`h6_classify_bit` / `h6_classify_u8`**: Fused classification + 64-bit `(foreground, spanning)` reduction using 1-bit `spanBits[]` lookups (`16` block Z-slices per threadgroup in bit-packed mode), with a `simd_all` fast path that copies input words directly when a full 64-voxel strip is spanning or non-spanning.
 
-- Maps `INPUT.raw` via `mmap` + page-aligned `device.makeBuffer(bytesNoCopy:)` (zero-copy unified memory) and reuses a single bounded `parentBuffer` across all slabs (bypassing the 4 GiB `MTLDevice.maxBufferLength` limit and keeping RSS < 100 MiB on 537M-voxel `berea.raw`).
-- Pass 1 pipelines GPU slab labeling with CPU boundary-face compaction and flat union-find stitching. Only distinct boundary roots are tracked (strictly interior components are guaranteed non-spanning).
-- Pass 2 re-labels each slab (deterministic minimum-voxel canonical roots), seeds only that slab's spanning boundary roots, classifies on GPU, and double-buffers async sequential disk writes overlapped with GPU execution.
+### Voxel-Level `32x8x4` Tile Union-Find & Slabbed Out-of-Core Mode
+
+Used for small `< 2M` voxel `u8` inputs, explicit `--depth D` slabbed solves, and volumes exceeding the whole-volume `H6-BUF` budget:
+
+- Maps `INPUT.raw` via `mmap` + page-aligned `device.makeBuffer(bytesNoCopy:)` (zero-copy unified memory) and reuses a bounded `parentBuffer` across slabs.
+- Pass 1 pipelines GPU slab labeling (`tile_label`, `stitch_{y,z,x}`, `extract_faces`) with CPU boundary-face compaction and flat union-find stitching (`SlabStitcher`).
+- Pass 2 re-labels each slab, seeds only spanning boundary roots (`mark_spanning_roots`), classifies on GPU (`classify_output`), and double-buffers async sequential disk writes overlapped with GPU execution.
 
 ## Persistent C-ABI (`libpore_metal.dylib`)
 
-See [`pore_metal.h`](pore_metal.h) for full declarations. The library keeps `MTLDevice`, `MTLCommandQueue`, pipelines, and reusable GPU scratch buffers alive across calls in-process (eliminating the ~55–65 ms Metal device/process startup penalty) and serializes GPU execution with an internal lock for thread safety.
+See [`pore_metal.h`](pore_metal.h) for full declarations. The library keeps `MTLDevice`, `MTLCommandQueue`, compiled pipelines, and reusable GPU scratch buffers alive across calls and serializes GPU execution with an internal lock.
 
 Exported symbols:
 
-- `int32_t pore_metal_init(void)` — Eagerly initializes Metal device and pipelines (optional; lazy-init happens automatically).
-- `const char* pore_metal_last_error(void)` — Returns UTF-8 description of the last error.
-- `int32_t pore_metal_solve(const char* input_path, uint32_t Z, uint32_t Y, uint32_t X, const char* output_path, uint32_t depth, PoreMetalStats* out_stats)` — File-to-file solve (whole-volume or slabbed).
-- `int32_t pore_metal_solve_buffer(const uint8_t* input, uint32_t Z, uint32_t Y, uint32_t X, uint8_t* output, uint32_t depth, PoreMetalStats* out_stats)` — In-memory buffer solve.
-- `int32_t pore_metal_label_slab(const uint8_t* slab_input, uint32_t slab_z, uint32_t Y, uint32_t X, uint32_t* top_face_out, uint32_t* bottom_face_out, uint32_t* face_roots_out, uint32_t face_roots_cap, uint32_t* out_face_count, double* out_gpu_ms)` — Labels a single Z-slab on GPU and emits 1-based compact boundary IDs (`0` = rock) matching `engine.py`'s `Stitch` convention plus canonical `face_roots_out`.
-- `int32_t pore_metal_classify_slab(const uint8_t* slab_input, uint32_t slab_z, uint32_t Y, uint32_t X, const uint32_t* face_roots, const uint8_t* accepted, uint32_t face_count, uint8_t* output, uint64_t* out_foreground, uint64_t* out_spanning, double* out_gpu_ms)` — Classifies a single Z-slab on GPU given `face_roots` and a boolean `accepted[face_count + 1]` LUT from CPU stitching.
+- `pore_metal_init()` — Eagerly initializes Metal device and pipelines (optional; lazy-init is automatic).
+- `pore_metal_last_error()` — Returns thread-local UTF-8 description of the last error.
+- `pore_metal_solve(...)` — File-to-file `uint8` solve (whole-volume `H6-BUF`, voxel-UF, or slabbed).
+- `pore_metal_solve_buffer(...)` — In-memory `uint8` buffer solve.
+- `pore_metal_solve_bit(...)` — File-to-file native 1-bit `H6-BUF` solve.
+- `pore_metal_solve_bit_buffer(...)` — In-memory native 1-bit `uint64_t` buffer `H6-BUF` solve.
+- `pore_metal_label_slab(...)` / `pore_metal_classify_slab(...)` — Single-slab GPU APIs for hybrid CPU + GPU slab scheduling.
 
 Return codes: `0` = OK, `1` = invalid argument, `2` = I/O error, `3` = non-binary input, `4` = Metal device/memory error, `5` = runtime error.
 
 ## Files
 
-- `MetalShaders.swift` — Embedded MSL kernels + `MTLBinaryArchive` disk cache.
-- `SlabSupport.swift` — CPU face stitching (`SlabStitcher`, `RootMap`, union-find), `MappedInputFile`, `SlabSource`/`SlabSink`, and POSIX file I/O helpers.
-- `PoreMetalEngine.swift` — Persistent `PoreMetalEngine` (whole-volume, slabbed out-of-core, single-slab APIs).
+- `MetalShaders.swift` — Voxel-level MSL kernels + `MTLBinaryArchive` disk cache.
+- `H6Shaders.swift` — `H6-BUF` MSL kernels (`h6_tile_label`, seam/multi stitch, face/spanBits marking, bit/u8 classify, u8-to-bit packer).
+- `H6Engine.swift` — `H6-BUF` host orchestration (native 1-bit file/buffer, overflow reallocation, streamed `u8` whole-volume mode).
+- `SlabSupport.swift` — CPU face stitching (`SlabStitcher`, `RootMap`, union-find), `MappedInputFile`, and POSIX file I/O helpers.
+- `PoreMetalEngine.swift` — Persistent `PoreMetalEngine` (device/pipeline init, buffer reuse, auto solver routing, slabbed out-of-core and single-slab APIs).
 - `PoreMetalCAPI.swift` — `@_cdecl` C-ABI exports compiled into `libpore_metal.dylib`.
 - `pore_metal.h` — C header matching `libpore_metal.dylib`.
 - `main.swift` — Thin CLI wrapper compiled into `pore-metal`.

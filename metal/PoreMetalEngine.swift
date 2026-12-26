@@ -20,14 +20,18 @@ public final class PoreMetalEngine {
     public let device: MTLDevice
     let commandQueue: MTLCommandQueue
     let pipelines: MetalPipelines
-    private let execLock = NSLock()
+    let execLock = NSLock()
 
     // Reusable buffers across persistent dylib calls and slabs
-    private var parentBuffer: MTLBuffer?
-    private var flagsBuffer: MTLBuffer?
-    private var statsBuffer: MTLBuffer
-    private var stagingInputBuffer: MTLBuffer?
-    private var outputBuffers: [MTLBuffer?] = [nil, nil]
+    var parentBuffer: MTLBuffer?
+    var flagsBuffer: MTLBuffer?
+    var statsBuffer: MTLBuffer
+    var stagingInputBuffer: MTLBuffer?
+    var h6BitBuffer: MTLBuffer?
+    var h6MultiBuffer: MTLBuffer?
+    var h6TileRootsBuffer: MTLBuffer?
+    var h6SpanBitsBuffer: MTLBuffer?
+    var outputBuffers: [MTLBuffer?] = [nil, nil]
     private var topFaceBuffers: [MTLBuffer?] = [nil, nil]
     private var botFaceBuffers: [MTLBuffer?] = [nil, nil]
     private var spanningRootsBuffer: MTLBuffer?
@@ -38,16 +42,32 @@ public final class PoreMetalEngine {
         }
         let tCompile0 = CFAbsoluteTimeGetCurrent()
         let pipelines = try buildMetalPipelines(device: dev)
-        guard pipelines.tileLabel.threadExecutionWidth == 32 else {
-            throw PoreMetalError.device(
-                "Unsupported Metal SIMD execution width \(pipelines.tileLabel.threadExecutionWidth); expected 32"
-            )
+        let simd32Pipelines: [(String, MTLComputePipelineState)] = [
+            ("tile_label", pipelines.tileLabel),
+            ("stitch_y", pipelines.stitchY),
+            ("stitch_z", pipelines.stitchZ),
+            ("stitch_x", pipelines.stitchX),
+            ("classify_output", pipelines.classifyOutput),
+            ("h6_tile_label", pipelines.h6TileLabel),
+            ("h6_stitch_y", pipelines.h6StitchY),
+            ("h6_stitch_z", pipelines.h6StitchZ),
+            ("h6_stitch_x", pipelines.h6StitchX),
+            ("h6_classify_bit", pipelines.h6ClassifyBit),
+            ("h6_pack_u8_to_bit", pipelines.h6PackU8ToBit),
+            ("h6_classify_u8", pipelines.h6ClassifyU8),
+        ]
+        for (name, pso) in simd32Pipelines {
+            guard pso.threadExecutionWidth == 32 else {
+                throw PoreMetalError.device(
+                    "Unsupported Metal SIMD execution width \(pso.threadExecutionWidth) for '\(name)'; expected 32"
+                )
+            }
         }
         guard let queue = dev.makeCommandQueue() else {
             throw PoreMetalError.device("Failed to create Metal command queue")
         }
         let compileMs = (CFAbsoluteTimeGetCurrent() - tCompile0) * 1000.0
-        guard let sBuf = dev.makeBuffer(length: 64, options: .storageModeShared) else {
+        guard let sBuf = dev.makeBuffer(length: 1024, options: .storageModeShared) else {
             throw PoreMetalError.device("Failed to allocate stats buffer")
         }
         return (PoreMetalEngine(device: dev, commandQueue: queue, pipelines: pipelines, statsBuffer: sBuf), compileMs)
@@ -60,7 +80,7 @@ public final class PoreMetalEngine {
         self.statsBuffer = statsBuffer
     }
 
-    private func ensureBuffer(_ slot: inout MTLBuffer?, minBytes: Int, options: MTLResourceOptions, label: String) throws -> MTLBuffer {
+    func ensureBuffer(_ slot: inout MTLBuffer?, minBytes: Int, options: MTLResourceOptions, label: String) throws -> MTLBuffer {
         let needed = max(64, minBytes)
         if let existing = slot, existing.length >= needed {
             return existing
@@ -78,7 +98,7 @@ public final class PoreMetalEngine {
         return buf
     }
 
-    private func prepareInput(
+    func prepareInput(
         source: SlabSource,
         byteOffset: Int,
         byteLength: Int,
@@ -100,13 +120,18 @@ public final class PoreMetalEngine {
         }
     }
 
-    private func ensureStatsZeroed() {
-        memset(statsBuffer.contents(), 0, 20)
+    func ensureStatsZeroed() {
+        memset(statsBuffer.contents(), 0, 768)
     }
 
-    private func readStats() -> (invalid: Bool, foreground: UInt64, spanning: UInt64) {
+    func readStats() -> (invalid: Bool, foreground: UInt64, spanning: UInt64) {
         let p = statsBuffer.contents().assumingMemoryBound(to: UInt32.self)
         return (p[0] != 0, (UInt64(p[2]) << 32) | UInt64(p[1]), (UInt64(p[4]) << 32) | UInt64(p[3]))
+    }
+
+    func readH6Stats() -> (invalid: Bool, foreground: UInt64, spanning: UInt64, extraCount: UInt32) {
+        let p = statsBuffer.contents().assumingMemoryBound(to: UInt32.self)
+        return (p[0] != 0, (UInt64(p[33]) << 32) | UInt64(p[32]), (UInt64(p[65]) << 32) | UInt64(p[64]), p[96])
     }
 
     private func chooseDepth(shape: VolumeShape, requestedDepth: Int) throws -> (depth: Int, useSlabbed: Bool) {
@@ -139,14 +164,14 @@ public final class PoreMetalEngine {
     // -------------------------------------------------------------------------
     // Metal Command Encoding Helpers
     // -------------------------------------------------------------------------
-    private func makeCommandBuffer(_ context: String) throws -> MTLCommandBuffer {
+    func makeCommandBuffer(_ context: String) throws -> MTLCommandBuffer {
         guard let cmd = commandQueue.makeCommandBuffer() else {
             throw PoreMetalError.runtime("Failed to create command buffer for \(context)")
         }
         return cmd
     }
 
-    private func encodeZeroFlags(cmdBuffer: MTLCommandBuffer, flagsBuffer: MTLBuffer, byteCount: Int) throws {
+    func encodeZeroFlags(cmdBuffer: MTLCommandBuffer, flagsBuffer: MTLBuffer, byteCount: Int) throws {
         guard let blit = cmdBuffer.makeBlitCommandEncoder() else {
             throw PoreMetalError.runtime("Failed to create blit encoder")
         }
@@ -293,7 +318,7 @@ public final class PoreMetalEngine {
         return gpuMs
     }
 
-    private func commitAndMeasure(_ cmd: MTLCommandBuffer, context: String) throws -> Double {
+    func commitAndMeasure(_ cmd: MTLCommandBuffer, context: String) throws -> Double {
         let t0 = CFAbsoluteTimeGetCurrent()
         cmd.commit()
         return try waitAndMeasure(cmd, submittedAt: t0, context: context)
@@ -318,8 +343,8 @@ public final class PoreMetalEngine {
 
         return try solve(
             source: .mapped(mapped),
-            openSink: { .file(try openOutputFD(path: outputPath, distinctFrom: mapped), outputPath) },
-            shape: shape, depth: depth, useSlabbed: useSlabbed, compileMs: compileMs, initialReadMs: readMs
+            openSink: { .file(try openOutputFD(path: outputPath, distinctFrom: mapped, expectedBytes: shape.total), outputPath) },
+            shape: shape, depth: depth, useSlabbed: useSlabbed, requestedDepth: requestedDepth, compileMs: compileMs, initialReadMs: readMs
         )
     }
 
@@ -335,7 +360,7 @@ public final class PoreMetalEngine {
         return try solve(
             source: .pointer(input),
             openSink: { .pointer(output) },
-            shape: shape, depth: depth, useSlabbed: useSlabbed, compileMs: compileMs, initialReadMs: 0.0
+            shape: shape, depth: depth, useSlabbed: useSlabbed, requestedDepth: requestedDepth, compileMs: compileMs, initialReadMs: 0.0
         )
     }
 
@@ -345,13 +370,49 @@ public final class PoreMetalEngine {
         shape: VolumeShape,
         depth: Int,
         useSlabbed: Bool,
+        requestedDepth: Int,
         compileMs: Double,
         initialReadMs: Double
     ) throws -> SolveResult {
+        if requestedDepth == 0 {
+            let h6Env = ProcessInfo.processInfo.environment["PORE_METAL_H6_U8"]
+            let wantH6 = (h6Env == "1") || (h6Env != "0" && shape.total >= 2 * 1024 * 1024)
+            if wantH6 && canUseH6WholeVolumeU8(shape: shape) {
+                do {
+                    return try solveWholeVolumeH6U8(source: source, openSink: openSink, shape: shape, compileMs: compileMs, initialReadMs: initialReadMs)
+                } catch PoreMetalError.device where h6Env != "1" {
+                    // Fall back to voxel-level whole-volume or slabbed solver on extreme geometry/density.
+                }
+            }
+        }
         if !useSlabbed {
             return try solveWholeVolume(source: source, openSink: openSink, shape: shape, compileMs: compileMs, initialReadMs: initialReadMs)
         }
         return try solveSlabbed(source: source, openSink: openSink, shape: shape, depth: depth, compileMs: compileMs, initialReadMs: initialReadMs)
+    }
+
+    private func canUseH6WholeVolumeU8(shape: VolumeShape) -> Bool {
+        guard let bshape = try? validateBitDims(Z: shape.Z, Y: shape.Y, X: shape.X) else { return false }
+        let maxBuf = Int(device.maxBufferLength)
+        let parentEst = (bshape.numBlocks + max(1024, bshape.numBlocks / 16)) * 4
+        let outBufBytes: Int
+        let outTotalEst: Int
+        if shape.total > 128 * 1024 * 1024 {
+            let rawChunkZ = max(2, (64 * 1024 * 1024) / max(1, shape.xy))
+            let chunkZ = min(shape.Z, max(2, rawChunkZ & ~1))
+            let (cb, ov) = chunkZ.multipliedReportingOverflow(by: shape.xy)
+            if ov { return false }
+            outBufBytes = cb
+            let (doubleCb, ov2) = cb.multipliedReportingOverflow(by: 2)
+            if ov2 { return false }
+            outTotalEst = doubleCb
+        } else {
+            outBufBytes = shape.total
+            outTotalEst = shape.total
+        }
+        guard parentEst <= maxBuf && bshape.bitBytes <= maxBuf && outBufBytes <= maxBuf else { return false }
+        let memBudget = max(512 * 1024 * 1024, Int(device.recommendedMaxWorkingSetSize) / 2)
+        return (parentEst + bshape.bitBytes + outTotalEst + 64 * 1024 * 1024) <= memBudget
     }
 
     // -------------------------------------------------------------------------

@@ -2,7 +2,7 @@ SWIFT ?= swiftc
 SWIFTFLAGS ?= -O -whole-module-optimization
 TARGET := pore-metal
 DYLIB := libpore_metal.dylib
-CORE_SRCS := MetalShaders.swift SlabSupport.swift PoreMetalEngine.swift
+CORE_SRCS := MetalShaders.swift H6Shaders.swift SlabSupport.swift PoreMetalEngine.swift H6Engine.swift
 CLI_SRCS := $(CORE_SRCS) main.swift
 LIB_SRCS := $(CORE_SRCS) PoreMetalCAPI.swift
 

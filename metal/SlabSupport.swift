@@ -419,7 +419,7 @@ func checkDistinctPaths(inputPath: String, outputPath: String) throws {
     }
 }
 
-func openOutputFD(path: String, distinctFrom mapped: MappedInputFile) throws -> Int32 {
+func openOutputFD(path: String, distinctFrom mapped: MappedInputFile, expectedBytes: Int) throws -> Int32 {
     var preSt = stat()
     if stat(path, &preSt) == 0 && preSt.st_dev == mapped.dev && preSt.st_ino == mapped.ino {
         throw PoreMetalError.invalidArg("Input and output must refer to distinct files")
@@ -438,11 +438,23 @@ func openOutputFD(path: String, distinctFrom mapped: MappedInputFile) throws -> 
         close(fd)
         throw PoreMetalError.invalidArg("Input and output must refer to distinct files")
     }
-    if (outSt.st_mode & S_IFMT) == S_IFREG && outSt.st_size != 0 {
-        if ftruncate(fd, 0) != 0 {
-            let err = errno
-            close(fd)
-            throw PoreMetalError.io("Cannot truncate output file '\(path)': \(String(cString: strerror(err)))")
+    if (outSt.st_mode & S_IFMT) == S_IFREG {
+        let curSize = Int(outSt.st_size)
+        if curSize > expectedBytes {
+            if ftruncate(fd, off_t(expectedBytes)) != 0 {
+                let err = errno
+                close(fd)
+                throw PoreMetalError.io("Cannot truncate output file '\(path)': \(String(cString: strerror(err)))")
+            }
+        } else if curSize == 0 && expectedBytes >= 4 * 1024 * 1024 {
+            var store = fstore_t(
+                fst_flags: UInt32(F_ALLOCATEALL),
+                fst_posmode: F_PEOFPOSMODE,
+                fst_offset: 0,
+                fst_length: off_t(expectedBytes),
+                fst_bytesalloc: 0
+            )
+            _ = fcntl(fd, F_PREALLOCATE, &store)
         }
     }
     return fd

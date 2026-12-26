@@ -7,7 +7,7 @@ private func fail(_ message: String) -> Never {
 }
 
 private func printUsage(_ prog: String) {
-    print("Usage: \(prog) INPUT.raw Z Y X OUTPUT.bin [--depth D] [--json]")
+    print("Usage: \(prog) [--bitpacked] INPUT Z Y X OUTPUT [--depth D] [--json]")
 }
 
 private func parsePositiveInt(_ str: String, name: String) throws -> Int {
@@ -47,6 +47,7 @@ private func runCLI() throws {
     var positional: [String] = []
     var requestedDepth = 0
     var emitJSON = false
+    var bitpacked = false
 
     var i = 1
     while i < args.count {
@@ -56,6 +57,9 @@ private func runCLI() throws {
             exit(0)
         } else if arg == "--json" {
             emitJSON = true
+            i += 1
+        } else if arg == "--bitpacked" {
+            bitpacked = true
             i += 1
         } else if arg == "--depth" {
             guard i + 1 < args.count else {
@@ -76,7 +80,11 @@ private func runCLI() throws {
     }
 
     guard positional.count == 5 else {
-        fail("Usage: \(prog) INPUT.raw Z Y X OUTPUT.bin [--depth D] [--json]")
+        fail("Usage: \(prog) [--bitpacked] INPUT Z Y X OUTPUT [--depth D] [--json]")
+    }
+
+    if bitpacked && requestedDepth > 0 {
+        throw PoreMetalError.invalidArg("--depth is not supported with --bitpacked")
     }
 
     let inputPath = positional[0]
@@ -86,15 +94,27 @@ private func runCLI() throws {
     let outputPath = positional[4]
 
     let (engine, compileMs) = try PoreMetalEngine.shared()
-    let res = try engine.solveFile(
-        inputPath: inputPath,
-        Z: zDim,
-        Y: yDim,
-        X: xDim,
-        outputPath: outputPath,
-        requestedDepth: requestedDepth,
-        compileMs: compileMs
-    )
+    let res: SolveResult
+    if bitpacked {
+        res = try engine.solveBitFile(
+            inputPath: inputPath,
+            Z: zDim,
+            Y: yDim,
+            X: xDim,
+            outputPath: outputPath,
+            compileMs: compileMs
+        )
+    } else {
+        res = try engine.solveFile(
+            inputPath: inputPath,
+            Z: zDim,
+            Y: yDim,
+            X: xDim,
+            outputPath: outputPath,
+            requestedDepth: requestedDepth,
+            compileMs: compileMs
+        )
+    }
 
     if emitJSON {
         let json = String(

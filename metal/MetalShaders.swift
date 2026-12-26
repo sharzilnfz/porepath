@@ -512,11 +512,21 @@ struct MetalPipelines {
     let extractFaces: MTLComputePipelineState
     let markSpanningRoots: MTLComputePipelineState
     let classifyOutput: MTLComputePipelineState
+    let h6TileLabel: MTLComputePipelineState
+    let h6StitchY: MTLComputePipelineState
+    let h6StitchZ: MTLComputePipelineState
+    let h6StitchX: MTLComputePipelineState
+    let h6StitchMulti: MTLComputePipelineState
+    let h6MarkFaces: MTLComputePipelineState
+    let h6MarkTileRoots: MTLComputePipelineState
+    let h6ClassifyBit: MTLComputePipelineState
+    let h6PackU8ToBit: MTLComputePipelineState
+    let h6ClassifyU8: MTLComputePipelineState
 }
 
 private func computeCacheKey(deviceName: String, source: String) -> String {
     let osVer = ProcessInfo.processInfo.operatingSystemVersionString
-    let payload = "v2|\(deviceName)|\(osVer)|\(source)"
+    let payload = "v3|\(deviceName)|\(osVer)|\(source)"
     let digest = SHA256.hash(data: Data(payload.utf8))
     return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
 }
@@ -555,8 +565,9 @@ private func resolveBinaryArchiveURL(cacheKey: String) -> URL? {
 }
 
 func buildMetalPipelines(device: MTLDevice) throws -> MetalPipelines {
-    let library = try device.makeLibrary(source: metalShaderSource, options: nil)
-    let cacheKey = computeCacheKey(deviceName: device.name, source: metalShaderSource)
+    let combinedSource = metalShaderSource + "\n" + h6ShaderSource
+    let library = try device.makeLibrary(source: combinedSource, options: nil)
+    let cacheKey = computeCacheKey(deviceName: device.name, source: combinedSource)
     let archiveURL = resolveBinaryArchiveURL(cacheKey: cacheKey)
 
     let kernelNames = [
@@ -568,6 +579,16 @@ func buildMetalPipelines(device: MTLDevice) throws -> MetalPipelines {
         "extract_faces",
         "mark_spanning_roots",
         "classify_output",
+        "h6_tile_label",
+        "h6_stitch_y",
+        "h6_stitch_z",
+        "h6_stitch_x",
+        "h6_stitch_multi",
+        "h6_mark_faces",
+        "h6_mark_tile_roots",
+        "h6_classify_bit",
+        "h6_pack_u8_to_bit",
+        "h6_classify_u8",
     ]
 
     var loadedArchive: MTLBinaryArchive? = nil
@@ -637,6 +658,16 @@ func buildMetalPipelines(device: MTLDevice) throws -> MetalPipelines {
         markFaces: psos["mark_faces"]!,
         extractFaces: psos["extract_faces"]!,
         markSpanningRoots: psos["mark_spanning_roots"]!,
-        classifyOutput: psos["classify_output"]!
+        classifyOutput: psos["classify_output"]!,
+        h6TileLabel: psos["h6_tile_label"]!,
+        h6StitchY: psos["h6_stitch_y"]!,
+        h6StitchZ: psos["h6_stitch_z"]!,
+        h6StitchX: psos["h6_stitch_x"]!,
+        h6StitchMulti: psos["h6_stitch_multi"]!,
+        h6MarkFaces: psos["h6_mark_faces"]!,
+        h6MarkTileRoots: psos["h6_mark_tile_roots"]!,
+        h6ClassifyBit: psos["h6_classify_bit"]!,
+        h6PackU8ToBit: psos["h6_pack_u8_to_bit"]!,
+        h6ClassifyU8: psos["h6_classify_u8"]!
     )
 }

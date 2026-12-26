@@ -172,6 +172,68 @@ public func pore_metal_solve_buffer(
     }
 }
 
+@_cdecl("pore_metal_solve_bit")
+public func pore_metal_solve_bit(
+    _ inputPath: UnsafePointer<CChar>?,
+    _ Z: UInt32,
+    _ Y: UInt32,
+    _ X: UInt32,
+    _ outputPath: UnsafePointer<CChar>?,
+    _ outStats: UnsafeMutableRawPointer?
+) -> Int32 {
+    guard let inC = inputPath, let outC = outputPath else {
+        setLastError("input_path and output_path must be non-NULL")
+        return 1
+    }
+    do {
+        let (engine, compileMs) = try PoreMetalEngine.shared()
+        let res = try engine.solveBitFile(
+            inputPath: String(cString: inC),
+            Z: Int(Z),
+            Y: Int(Y),
+            X: Int(X),
+            outputPath: String(cString: outC),
+            compileMs: compileMs
+        )
+        writeStats(outStats, res)
+        clearLastError()
+        return 0
+    } catch {
+        return handleError(error)
+    }
+}
+
+@_cdecl("pore_metal_solve_bit_buffer")
+public func pore_metal_solve_bit_buffer(
+    _ inputU64: UnsafePointer<UInt64>?,
+    _ Z: UInt32,
+    _ Y: UInt32,
+    _ X: UInt32,
+    _ outputU64: UnsafeMutablePointer<UInt64>?,
+    _ outStats: UnsafeMutableRawPointer?
+) -> Int32 {
+    guard let inPtr = inputU64, let outPtr = outputU64 else {
+        setLastError("input_u64 and output_u64 pointers must be non-NULL")
+        return 1
+    }
+    do {
+        let (engine, compileMs) = try PoreMetalEngine.shared()
+        let res = try engine.solveBitBuffer(
+            input: inPtr,
+            Z: Int(Z),
+            Y: Int(Y),
+            X: Int(X),
+            output: outPtr,
+            compileMs: compileMs
+        )
+        writeStats(outStats, res)
+        clearLastError()
+        return 0
+    } catch {
+        return handleError(error)
+    }
+}
+
 @_cdecl("pore_metal_label_slab")
 public func pore_metal_label_slab(
     _ slabInput: UnsafePointer<UInt8>?,
