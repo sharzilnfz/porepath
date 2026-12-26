@@ -16,6 +16,11 @@ import numpy as np
 METAL_DIR = Path(__file__).resolve().parent.parent
 BINARY = METAL_DIR / "pore-metal"
 
+if "pytest" in sys.modules and not BINARY.is_file():
+    import pytest
+
+    pytest.skip("build optional Metal backend first", allow_module_level=True)
+
 
 def reference_spanning_pores(vol: np.ndarray) -> np.ndarray:
     """Exact 6-connected CPU reference oracle (BFS per component).
