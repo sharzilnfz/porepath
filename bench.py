@@ -20,15 +20,8 @@ from pathlib import Path
 
 import psutil
 
-ALL_METHODS = (
-    "selective",
-    "packed-all",
-    "all-runs",
-    "reference",
-    "metal",
-    "compressed",
-)
-SINGLE_WORKER = frozenset({"reference", "metal"})
+from porepath import ALL_METHODS, SINGLE_WORKER_METHODS
+
 CSV_FIELDS = (
     "round",
     "method",
@@ -43,6 +36,10 @@ CSV_FIELDS = (
     "spanning",
     "sha256",
     "verified",
+    "scan_s",
+    "stitch_s",
+    "render_s",
+    "write_s",
 )
 SAMPLE_S = 0.01
 
@@ -117,10 +114,11 @@ def run_once(
             )
         res = json.loads((tmp / "result.json").read_text())
         ret = res.get("retained_run_bytes")
+        res_depth = res.get("depth")
         return {
             "method": res.get("method", method),
             "workers": int(res.get("workers", workers)),
-            "depth": depth,
+            "depth": "" if res_depth is None else int(res_depth),
             "seconds": float(res["seconds"]),
             "wall_seconds": round(wall_s, 6),
             "peak_rss_bytes": peak_rss,
@@ -129,6 +127,10 @@ def run_once(
             "foreground": int(res["foreground"]),
             "spanning": int(res["spanning"]),
             "sha256": _sha256(tmp / "volume.bin", z * y * x),
+            "scan_s": res.get("scan_s", ""),
+            "stitch_s": res.get("stitch_s", ""),
+            "render_s": res.get("render_s", ""),
+            "write_s": res.get("write_s", ""),
         }
 
 
@@ -195,7 +197,7 @@ def main(argv: list[str] | None = None) -> int:
         dict.fromkeys(
             (m, w)
             for m in args.methods
-            for w in ([1] if m in SINGLE_WORKER else args.workers)
+            for w in ([1] if m in SINGLE_WORKER_METHODS else args.workers)
         )
     )
     ref_sha = (

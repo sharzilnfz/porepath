@@ -1,8 +1,11 @@
 """End-to-end parity against two independent flood fills."""
 
+import subprocess
+
 import numpy as np
 import pytest
 
+from engine import load_metal_lib
 from porepath import ROOT, run
 
 
@@ -35,8 +38,8 @@ def cases():
     a = np.zeros((8, 5, 11), np.uint8)
     # One path has to cross the z=3 interface three times.
     a[:5, 0, 0] = a[4, 0, :5] = a[1:5, 0, 4] = a[1, 0, 4:9] = a[1:, 0, 8] = 1
-    a[3, 0:3, 8] = 1  # side branch
-    a[:, 4, 10] = 1  # independent second spanning region
+    a[3, 0:3, 8] = 1
+    a[:, 4, 10] = 1
     a[2, 2, 3] = 1
     yield a
     rng = np.random.default_rng(449)
@@ -45,22 +48,42 @@ def cases():
             yield (rng.random(shape) < p).astype(np.uint8)
 
 
+def _require_metal(method):
+    if method == "metal" and not (
+        (ROOT / "metal/pore-metal").is_file() or load_metal_lib() is not None
+    ):
+        pytest.skip("build optional Metal backend first")
+    if method == "hybrid" and load_metal_lib() is None:
+        pytest.skip("build optional Metal dylib with GPU access first")
+
+
 @pytest.mark.parametrize(
     "method",
-    ["reference", "compressed", "selective", "packed-all", "all-runs", "metal"],
+    [
+        "reference",
+        "compressed",
+        "selective",
+        "packed-all",
+        "all-runs",
+        "blood-native",
+        "adaptive",
+        "recompute",
+        "metal",
+        "hybrid",
+    ],
 )
 def test_parity(method, tmp_path):
-    if method == "metal" and not (ROOT / "metal/pore-metal").is_file():
-        pytest.skip("build optional Metal backend first")
+    _require_metal(method)
     file = tmp_path / "input.raw"
     for i, mask in enumerate(cases()):
         mask.tofile(file)
         expected = oracle(mask)
-        for depth in [1, 3, 64] if method not in ["reference", "metal"] else [3]:
+        depths = [3] if method in ("reference", "metal") else [1, 3, 64]
+        for depth in depths:
             result = run(file, mask.shape, tmp_path, method, workers=3, depth=depth)
             actual = np.fromfile(tmp_path / "volume.bin", np.uint8).reshape(mask.shape)
             np.testing.assert_array_equal(
-                actual, expected, err_msg=f"case {i}, {depth=}"
+                actual, expected, err_msg=f"{method} case {i}, {depth=}"
             )
             assert result["spanning"] == np.count_nonzero(expected == 2)
             assert result["foreground"] == mask.sum()
@@ -75,16 +98,18 @@ def test_errors(tmp_path):
     assert not (tmp_path / "result.json").exists()
 
 
-@pytest.mark.parametrize("method", ["selective", "reference", "compressed", "metal"])
+@pytest.mark.parametrize(
+    "method",
+    ["selective", "blood-native", "adaptive", "recompute", "reference", "compressed", "metal", "hybrid"],
+)
 def test_nonbinary_rejected(method, tmp_path):
-    if method == "metal" and not (ROOT / "metal/pore-metal").is_file():
-        pytest.skip("Optional Metal unavailable")
+    _require_metal(method)
     file = tmp_path / "bad.raw"
     file.write_bytes(bytes([0, 1, 0, 255]))
-    import subprocess
-
-    with pytest.raises((ValueError, subprocess.CalledProcessError)):
+    with pytest.raises((ValueError, subprocess.CalledProcessError)) as exc_info:
         run(file, (2, 1, 2), tmp_path, method, depth=1)
+    msg = str(exc_info.value).lower()
+    assert any(k in msg for k in ("binary", "voxel", "0 or 1")), msg
     assert not (tmp_path / "volume.bin").exists()
 
 
@@ -96,3 +121,14 @@ def test_truncated_during_reconstruction(tmp_path):
     slab = Slab(0, 2, 1, 1, np.empty((0, 3), np.uint32))
     with pytest.raises(ValueError, match="changed"):
         render(path, slab, np.array([False, True]))
+
+
+def test_hybrid_rejects_short_file(tmp_path):
+    if load_metal_lib() is None:
+        pytest.skip("build optional Metal dylib with GPU access first")
+    from engine import analyze_hybrid
+
+    path = tmp_path / "short.raw"
+    path.write_bytes(bytes([1, 0]))
+    with pytest.raises(ValueError, match="byte per voxel"):
+        analyze_hybrid(path, (2, 2, 2), tmp_path / "out.bin", depth=1, workers=1)

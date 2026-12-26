@@ -22,8 +22,11 @@ SAMPLES = {
 }
 
 
+ROOT = Path(__file__).resolve().parent
+
+
 def prepare(name):
-    data = Path("data")
+    data = ROOT / "data"
     data.mkdir(exist_ok=True)
     sample, shape, digest = SAMPLES[name]
     archive = data / (name + ".gz")
@@ -51,6 +54,7 @@ def prepare(name):
         fragmented.astype(np.uint8).tofile(data / "random.raw")
     else:
         raw[448:576].tofile(data / "Berea128.raw")
+        raw[464:560, 314:410, 314:410].tofile(data / "Berea96.raw")
         # Same workload per worker. Only the number of slabs changes.
         for workers in [1, 2, 4]:
             with (data / f"weak{workers}.raw").open("wb") as out:

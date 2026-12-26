@@ -1,6 +1,7 @@
 """Command line entry point. Coordinates are always Z, Y, X."""
 
 import argparse
+import ctypes
 import json
 import math
 import subprocess
@@ -8,13 +9,42 @@ import tempfile
 import time
 from pathlib import Path
 
-import cc3d
 import numpy as np
 
-from engine import ROOT, analyze
+from engine import (
+    ROOT,
+    PoreMetalStats,
+    analyze,
+    analyze_hybrid,
+    check_metal_rc,
+    load_metal_lib,
+)
+
+ALL_METHODS = (
+    "blood-native",
+    "adaptive",
+    "recompute",
+    "selective",
+    "packed-all",
+    "all-runs",
+    "reference",
+    "metal",
+    "hybrid",
+    "compressed",
+)
+
+SINGLE_WORKER_METHODS = frozenset({"reference", "metal"})
+
+BLOOD_NATIVE_METHODS = {
+    "blood-native": "selective",
+    "adaptive": "adaptive",
+    "recompute": "recompute",
+}
 
 
 def reference(file, shape, output):
+    import cc3d
+
     raw = np.fromfile(file, dtype=np.uint8).reshape(shape)
     if raw.max() > 1:
         raise ValueError("Expected binary input")
@@ -31,6 +61,94 @@ def reference(file, shape, output):
     }
 
 
+def _run_blood_native(file, shape, target, depth, workers, mode):
+    z, y, x = shape
+    cmd = [
+        str(ROOT / "pore-kernel"),
+        "solve",
+        str(file),
+        str(z),
+        str(y),
+        str(x),
+        str(target),
+        str(workers),
+        str(depth),
+        mode,
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        raise ValueError(
+            proc.stderr.strip() or f"pore-kernel solve failed ({proc.returncode})"
+        )
+    data = json.loads(proc.stdout.strip().splitlines()[-1])
+    data.pop("seconds", None)
+    return data
+
+
+def _format_metal_stats(fg, sp, slabs, depth, gpu_ms, read_ms, write_ms):
+    return {
+        "foreground": int(fg),
+        "spanning": int(sp),
+        "slabs": int(slabs),
+        "metal_depth": int(depth) if slabs > 1 else None,
+        "gpu_s": round(float(gpu_ms) / 1000.0, 6),
+        "read_s": round(float(read_ms) / 1000.0, 6),
+        "write_s": round(float(write_ms) / 1000.0, 6),
+    }
+
+
+def _run_metal(file, shape, target, depth=0):
+    z, y, x = shape
+    lib = load_metal_lib()
+    if lib is not None:
+        st = PoreMetalStats()
+        rc = lib.pore_metal_solve(
+            str(file).encode("utf-8"),
+            z,
+            y,
+            x,
+            str(target).encode("utf-8"),
+            depth,
+            ctypes.byref(st),
+        )
+        check_metal_rc(lib, rc)
+        return _format_metal_stats(
+            st.foreground,
+            st.spanning,
+            st.slabs,
+            st.depth,
+            st.gpu_ms,
+            st.read_ms,
+            st.write_ms,
+        )
+    cmd = [
+        str(ROOT / "metal/pore-metal"),
+        str(file),
+        str(z),
+        str(y),
+        str(x),
+        str(target),
+        "--json",
+    ]
+    if depth > 0:
+        cmd.extend(["--depth", str(depth)])
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        raise ValueError(
+            proc.stderr.strip() or f"pore-metal failed ({proc.returncode})"
+        )
+    data = json.loads(proc.stdout.strip().splitlines()[-1])
+    return _format_metal_stats(
+        data["foreground"],
+        data["spanning"],
+        data.get("slabs", 1),
+        data.get("depth", 0),
+        data.get("gpu_ms", 0.0),
+        data.get("read_ms", 0.0),
+        data.get("write_ms", 0.0),
+    )
+
+
 def run(file, shape, folder, method="selective", workers=2, depth=32):
     if min(*shape, workers, depth) < 1 or math.prod(shape) != file.stat().st_size:
         raise ValueError("Expected positive dimensions and one byte per voxel")
@@ -45,18 +163,21 @@ def run(file, shape, folder, method="selective", workers=2, depth=32):
         start = time.perf_counter()
         if method == "reference":
             stats = reference(file, shape, target)
+            reported_depth = None
         elif method == "metal":
-            subprocess.run(
-                [ROOT / "metal/pore-metal", file, *map(str, shape), target], check=True
+            stats = _run_metal(file, shape, target, depth=0)
+            reported_depth = stats.pop("metal_depth", None)
+        elif method in BLOOD_NATIVE_METHODS:
+            stats = _run_blood_native(
+                file, shape, target, depth, workers, BLOOD_NATIVE_METHODS[method]
             )
-            a = np.memmap(target, dtype=np.uint8, mode="r", shape=shape)
-            stats = {
-                "foreground": int(np.count_nonzero(a)),
-                "spanning": sum(int(np.count_nonzero(layer == 2)) for layer in a),
-            }
-            del a
+            reported_depth = depth
+        elif method == "hybrid":
+            stats = analyze_hybrid(file, shape, target, depth, workers)
+            reported_depth = depth
         else:
             stats = analyze(file, shape, target, depth, workers, method)
+            reported_depth = depth
         elapsed = time.perf_counter() - start
         if target.stat().st_size != math.prod(shape):
             raise RuntimeError("Incomplete classification")
@@ -65,10 +186,8 @@ def run(file, shape, folder, method="selective", workers=2, depth=32):
             shape=list(shape),
             seconds=elapsed,
             method=method,
-            workers=workers
-            if method in ("selective", "packed-all", "all-runs", "compressed")
-            else 1,
-            depth=None if method in ("reference", "metal") else depth,
+            workers=1 if method in SINGLE_WORKER_METHODS else workers,
+            depth=reported_depth,
             **stats,
         )
         info = Path(tmp) / "result.json"
@@ -85,18 +204,7 @@ if __name__ == "__main__":
     cli.add_argument("--out", type=Path, default=Path("out/latest"))
     cli.add_argument("--depth", type=int, default=32)
     cli.add_argument("--workers", type=int, default=2)
-    cli.add_argument(
-        "--method",
-        choices=[
-            "selective",
-            "packed-all",
-            "all-runs",
-            "reference",
-            "compressed",
-            "metal",
-        ],
-        default="selective",
-    )
+    cli.add_argument("--method", choices=ALL_METHODS, default="selective")
     cfg = cli.parse_args()
     try:
         print(
@@ -104,5 +212,5 @@ if __name__ == "__main__":
                 run(cfg.input, cfg.shape, cfg.out, cfg.method, cfg.workers, cfg.depth)
             )
         )
-    except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+    except (ValueError, OSError, RuntimeError, subprocess.CalledProcessError) as exc:
         cli.error(str(exc))
