@@ -35,14 +35,14 @@ def scan(file, shape, span, method):
     y, x = shape[1:]
     start, size = span
     area = y * x
-    with open(file, "rb") as f:
-        f.seek(start)
-        raw = f.read(size)
-    if len(raw) != size or np.frombuffer(raw, np.uint8).max() > 1:
-        raise ValueError("Expected uint8 voxels 0 or 1")
     if method == "compressed":
+        with open(file, "rb") as f:
+            f.seek(start)
+            raw = np.fromfile(f, np.uint8, count=size)
+        if raw.size != size or raw.max() > 1:
+            raise ValueError("Expected binary input")
         labels, count = cc3d.connected_components(
-            np.frombuffer(raw, np.uint8).copy().reshape(-1, y, x),
+            raw.reshape(-1, y, x),
             connectivity=6,
             return_N=True,
             out_dtype=np.uint32,
@@ -55,8 +55,13 @@ def scan(file, shape, span, method):
             labels[-1].flatten(),
             0,
         )
-    cmd = [ROOT / "pore-kernel", str(x), str(y)]
-    buf = subprocess.run(cmd, input=raw, stdout=subprocess.PIPE, check=True).stdout
+    cmd = [ROOT / "pore-kernel", str(x), str(y), str(size)]
+    with open(file, "rb") as f:
+        f.seek(start)
+        proc = subprocess.run(cmd, stdin=f, capture_output=True)
+        if proc.returncode:
+            raise ValueError(proc.stderr.decode().strip() or "Blood kernel failed")
+        buf = proc.stdout
     count, nruns = map(int, np.frombuffer(buf, dtype="<u4", count=2))
     runs = np.frombuffer(buf, dtype="<u4", offset=8).reshape(nruns, 3)
     top = face(runs[: np.searchsorted(runs[:, 0], area)], 0, area)
