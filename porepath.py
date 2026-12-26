@@ -3,13 +3,14 @@
 import argparse
 import json
 import math
-from pathlib import Path
 import subprocess
 import tempfile
 import time
+from pathlib import Path
 
 import cc3d
 import numpy as np
+
 from engine import ROOT, analyze
 
 
@@ -24,10 +25,10 @@ def reference(file, shape, output):
     lut[0] = 0
     classified = lut[labels]
     classified.tofile(output)
-    return dict(
-        foreground=int(np.count_nonzero(raw)),
-        spanning=int(np.count_nonzero(classified == 2)),
-    )
+    return {
+        "foreground": int(np.count_nonzero(raw)),
+        "spanning": int(np.count_nonzero(classified == 2)),
+    }
 
 
 def run(file, shape, folder, method="selective", workers=2, depth=32):
@@ -49,10 +50,10 @@ def run(file, shape, folder, method="selective", workers=2, depth=32):
                 [ROOT / "metal/pore-metal", file, *map(str, shape), target], check=True
             )
             a = np.memmap(target, dtype=np.uint8, mode="r", shape=shape)
-            stats = dict(
-                foreground=int(np.count_nonzero(a)),
-                spanning=sum(int(np.count_nonzero(layer == 2)) for layer in a),
-            )
+            stats = {
+                "foreground": int(np.count_nonzero(a)),
+                "spanning": sum(int(np.count_nonzero(layer == 2)) for layer in a),
+            }
             del a
         else:
             stats = analyze(file, shape, target, depth, workers, method)
@@ -64,7 +65,9 @@ def run(file, shape, folder, method="selective", workers=2, depth=32):
             shape=list(shape),
             seconds=elapsed,
             method=method,
-            workers=workers if method in ("selective", "all-runs") else 1,
+            workers=workers
+            if method in ("selective", "packed-all", "all-runs", "compressed")
+            else 1,
             depth=depth,
             **stats,
         )
@@ -84,7 +87,14 @@ if __name__ == "__main__":
     cli.add_argument("--workers", type=int, default=2)
     cli.add_argument(
         "--method",
-        choices=["selective", "all-runs", "reference", "compressed", "metal"],
+        choices=[
+            "selective",
+            "packed-all",
+            "all-runs",
+            "reference",
+            "compressed",
+            "metal",
+        ],
         default="selective",
     )
     cfg = cli.parse_args()

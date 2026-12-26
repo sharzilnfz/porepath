@@ -2,7 +2,8 @@
 
 import numpy as np
 import pytest
-from porepath import run, ROOT
+
+from porepath import ROOT, run
 
 
 def oracle(mask):
@@ -45,7 +46,8 @@ def cases():
 
 
 @pytest.mark.parametrize(
-    "method", ["reference", "compressed", "selective", "all-runs", "metal"]
+    "method",
+    ["reference", "compressed", "selective", "packed-all", "all-runs", "metal"],
 )
 def test_parity(method, tmp_path):
     if method == "metal" and not (ROOT / "metal/pore-metal").is_file():

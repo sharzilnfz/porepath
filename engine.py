@@ -1,12 +1,15 @@
 """Slab scheduling, boundary equivalences and dominant-component exceptions."""
 
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-import subprocess
-import numpy as np
-import lz4.frame
+
 import cc3d
+import lz4.frame
+import numpy as np
+
+import codec
 
 ROOT = Path(__file__).resolve().parent
 
@@ -19,6 +22,7 @@ class Slab:
     dominant: int
     exceptions: np.ndarray | bytes
     base: int = 0
+    dense: bool = False
 
 
 def face(runs, offset, area):
@@ -50,7 +54,7 @@ def scan(file, shape, span, method):
         dtype = np.min_scalar_type(count)
         payload = lz4.frame.compress(labels.astype(dtype))
         return (
-            Slab(start, size, count, 0, payload),
+            Slab(start, size, count, 0, payload, dense=True),
             labels[0].flatten(),
             labels[-1].flatten(),
             0,
@@ -58,7 +62,7 @@ def scan(file, shape, span, method):
     cmd = [ROOT / "pore-kernel", str(x), str(y), str(size)]
     with open(file, "rb") as f:
         f.seek(start)
-        proc = subprocess.run(cmd, stdin=f, capture_output=True)
+        proc = subprocess.run(cmd, stdin=f, capture_output=True, check=False)
         if proc.returncode:
             raise ValueError(proc.stderr.decode().strip() or "Blood kernel failed")
         buf = proc.stdout
@@ -72,6 +76,8 @@ def scan(file, shape, span, method):
         # Maximize omitted records, not necessarily omitted voxels.
         dominant = int(np.bincount(runs[:, 2]).argmax())
         retained = runs[runs[:, 2] != dominant]
+    if method in ("selective", "packed-all"):
+        retained = codec.encode(retained)
     return Slab(start, size, count, dominant, retained), top, bottom, nruns
 
 
@@ -102,7 +108,7 @@ class Stitch:
 def render(file, slab, accepted):
     # The input supplies all positions for free. Only runs whose final status
     # differs from the most frequent label require a correction.
-    if isinstance(slab.exceptions, bytes):
+    if slab.dense:
         ids = np.frombuffer(
             lz4.frame.decompress(slab.exceptions), np.min_scalar_type(slab.count)
         )
@@ -115,7 +121,11 @@ def render(file, slab, accepted):
     keep = bool(accepted[slab.dominant])
     if keep:
         out *= 2
-    patch = slab.exceptions
+    patch = (
+        codec.decode(slab.exceptions)
+        if isinstance(slab.exceptions, bytes)
+        else slab.exceptions
+    )
     if len(patch):
         patch = patch[accepted[patch[:, 2]] != keep]
     touched = int(patch[:, 1].sum())
@@ -159,11 +169,12 @@ def analyze(file, shape, output, depth, workers, method):
         raise ValueError(
             "Positive dimensions, fewer than 2^32 voxels per slab required"
         )
-    if method not in {"selective", "all-runs", "compressed"}:
+    if method not in {"selective", "packed-all", "all-runs", "compressed"}:
         raise ValueError(method)
     spans = [(k * area, min(depth, z - k) * area) for k in range(0, z, depth)]
     slabs = []
     stitch = Stitch()
+    previous = None
     count = runs = total = touched = spanning = 0
     with ThreadPoolExecutor(max_workers=workers) as pool:
 
@@ -176,7 +187,7 @@ def analyze(file, shape, output, depth, workers, method):
             slab.base = count
             top[top != 0] += count
             bottom[bottom != 0] += count
-            if slabs:
+            if previous is not None:
                 stitch.join(previous, top)
             else:
                 inlet = top
@@ -204,13 +215,13 @@ def analyze(file, shape, output, depth, workers, method):
                 spanning += int(arr.sum()) - pores
                 touched += fixed
                 f.write(arr)
-    return dict(
-        foreground=total,
-        spanning=spanning,
-        corrected_voxels=touched,
-        runs=runs,
-        retained_run_bytes=sum(memoryview(s.exceptions).nbytes for s in slabs),
-        spanning_networks=len(through),
-        local_components=count,
-        slabs=len(slabs),
-    )
+    return {
+        "foreground": total,
+        "spanning": spanning,
+        "corrected_voxels": touched,
+        "runs": runs,
+        "retained_run_bytes": sum(memoryview(s.exceptions).nbytes for s in slabs),
+        "spanning_networks": len(through),
+        "local_components": count,
+        "slabs": len(slabs),
+    }
