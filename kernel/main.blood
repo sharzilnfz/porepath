@@ -1,0 +1,66 @@
+namespace kernel
+
+priv fn run_cli() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { KernelError } {
+    let args = std.os.args()
+    if args.len() >= 1 && args[0] == "solve" {
+        let cfg = parse_solve_args(args)?
+        let summary = solve_volume(cfg)?
+        let json_line = format_solve_json(summary)
+        std.sys.Stdio.write_out(json_line) catch {
+            std.sys.IoError { .. } => fail .IoFailure
+        }
+        return
+    }
+    if args.len() >= 1 && args[0] == "solve-bit" {
+        let cfg = parse_solve_bit_args(args)?
+        let summary = solve_volume_bit(cfg)?
+        let json_line = format_solve_json(summary)
+        std.sys.Stdio.write_out(json_line) catch {
+            std.sys.IoError { .. } => fail .IoFailure
+        }
+        return
+    }
+    let cfg = parse_args(args)?
+    let input = match cfg.exact_bytes {
+        .Some(n) => read_exact_bytes(n)?
+        .None => std.sys.Stdio.read_all_bytes(MAX_SLAB_BYTES) catch {
+            std.sys.IoError { .. } => fail .IoFailure
+        }
+    }
+    let res = label_slab(input, cfg.x_dim, cfg.y_dim)?
+    let out = encode_result(res)
+    std.sys.Stdio.write_out(out) catch {
+        std.sys.IoError { .. } => fail .IoFailure
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let status = try {
+            run_cli()?
+            0
+        } catch {
+            KernelError.BadArgs => {
+                std.sys.Stdio.eprintln("usage: pore-kernel <X> <Y> [exact_bytes] | pore-kernel solve <input_path> <Z> <Y> <X> <output_path> <workers> <depth> <method> | pore-kernel solve-bit <in.bit> <Z> <Y> <X> <out.span.bit> <workers> <depth> <method>")
+                2
+            }
+            KernelError.BadInputSize => {
+                std.sys.Stdio.eprintln("error: input byte length must match requested dimensions and be valid")
+                2
+            }
+            KernelError.BadVoxel => {
+                std.sys.Stdio.eprintln("error: volume contains non-binary voxel byte (expected 0 or 1)")
+                2
+            }
+            KernelError.TooManyComponents => {
+                std.sys.Stdio.eprintln("error: total local component count exceeds 2^32 - 1")
+                2
+            }
+            KernelError.IoFailure => {
+                std.sys.Stdio.eprintln("error: I/O failure")
+                1
+            }
+        }
+        status
+    }
+}

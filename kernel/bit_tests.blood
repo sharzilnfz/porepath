@@ -1,0 +1,529 @@
+namespace kernel
+
+priv fn pack_u8_to_bit(mask: [u8], z_dim: u64, y_dim: u64, x_dim: u64, fill_pad_ones: bool) -> Vec<u8> {
+    let w_words = (x_dim + 63) / BITS_PER_WORD
+    let row_bytes = w_words * BYTES_PER_WORD
+    let total_bytes = z_dim * y_dim * row_bytes
+    let out = Vec.filled<u8>(total_bytes, 0)
+    let dst = out.items.slice_mut(0, total_bytes)
+    let tail_mask = compute_tail_mask(x_dim)
+    let pad_mask = tail_mask ^ U64_ALL_ONES
+    for z in 0..z_dim {
+        for y in 0..y_dim {
+            let row_off = (z * y_dim + y) * row_bytes
+            let src_row = (z * y_dim + y) * x_dim
+            for w in 0..w_words {
+                let word: u64 = 0
+                let x0 = w * BITS_PER_WORD
+                let x_lim = if x0 + BITS_PER_WORD < x_dim { x0 + BITS_PER_WORD } else { x_dim }
+                for x in x0..x_lim {
+                    if mask[src_row + x] != 0 {
+                        word = word | (1u64 << (x - x0))
+                    }
+                }
+                if fill_pad_ones && w == w_words - 1 {
+                    word = word | pad_mask
+                }
+                std.bytes.store_u64_le_slice(mut dst, row_off + (w << 3), word)
+            }
+        }
+    }
+    out
+}
+
+priv fn assert_bit_output_matches_u8(
+    in_bit: [u8],
+    span_bit: [u8],
+    exp_u8: [u8],
+    z_dim: u64,
+    y_dim: u64,
+    x_dim: u64,
+) {
+    let w_words = (x_dim + 63) / BITS_PER_WORD
+    let row_bytes = w_words * BYTES_PER_WORD
+    let tail_mask = compute_tail_mask(x_dim)
+    let pad_mask = tail_mask ^ U64_ALL_ONES
+    assert span_bit.len == z_dim * y_dim * row_bytes
+    for z in 0..z_dim {
+        for y in 0..y_dim {
+            let row_off = (z * y_dim + y) * row_bytes
+            let exp_row = (z * y_dim + y) * x_dim
+            for w in 0..w_words {
+                let in_w = std.bytes.load_u64_le(in_bit, row_off + (w << 3))
+                let sp_w = std.bytes.load_u64_le(span_bit, row_off + (w << 3))
+                if w == w_words - 1 {
+                    assert (sp_w & pad_mask) == 0
+                }
+                let x0 = w * BITS_PER_WORD
+                let x_lim = if x0 + BITS_PER_WORD < x_dim { x0 + BITS_PER_WORD } else { x_dim }
+                for x in x0..x_lim {
+                    let b = x - x0
+                    let in_v = ((in_w >> b) & 1).to_u8()
+                    let sp_v = ((sp_w >> b) & 1).to_u8()
+                    assert in_v + sp_v == exp_u8[exp_row + x]
+                }
+            }
+        }
+    }
+}
+
+test "parse_solve_bit_args validates dimensions, methods, and worker bounds" {
+    let ok_sel: Vec<str> = ["solve-bit", "in.bit", "4", "5", "65", "out.span.bit", "2", "32", "selective"]
+    let .Ok(c1) = try parse_solve_bit_args(ok_sel) else {
+        assert false
+        return
+    }
+    assert c1.z_dim == 4 && c1.y_dim == 5 && c1.x_dim == 65 && c1.workers == 2 && c1.depth == 32
+    assert c1.method == SolveMethod.Selective
+
+    let ok_adp: Vec<str> = ["solve-bit", "in.bit", "4", "5", "65", "out.span.bit", "256", "32", "adaptive"]
+    let .Ok(c2) = try parse_solve_bit_args(ok_adp) else {
+        assert false
+        return
+    }
+    assert c2.workers == 256 && c2.method == SolveMethod.Adaptive
+
+    let ok_rec: Vec<str> = ["solve-bit", "in.bit", "1", "1", "1", "out.span.bit", "1", "1", "recompute"]
+    assert (try parse_solve_bit_args(ok_rec)).is_ok()
+
+    let ok_all: Vec<str> = ["solve-bit", "in.bit", "1", "1", "129", "out.span.bit", "4", "8", "all-runs"]
+    assert (try parse_solve_bit_args(ok_all)).is_ok()
+
+    let bad_cmd: Vec<str> = ["solve", "in.bit", "4", "5", "65", "out.span.bit", "2", "32", "selective"]
+    assert (try parse_solve_bit_args(bad_cmd)).is_err()
+
+    let bad_method: Vec<str> = ["solve-bit", "in.bit", "4", "5", "65", "out.span.bit", "2", "32", "bogus"]
+    assert (try parse_solve_bit_args(bad_method)).is_err()
+
+    let bad_over_w: Vec<str> = ["solve-bit", "in.bit", "4", "5", "65", "out.span.bit", "257", "32", "selective"]
+    match try parse_solve_bit_args(bad_over_w) {
+        std.Result.Err { error } => assert error == KernelError.BadArgs
+        std.Result.Ok { .. } => assert false
+    }
+
+    let bad_zero_w: Vec<str> = ["solve-bit", "in.bit", "4", "5", "65", "out.span.bit", "0", "32", "selective"]
+    assert (try parse_solve_bit_args(bad_zero_w)).is_err()
+
+    let bad_zero_x: Vec<str> = ["solve-bit", "in.bit", "4", "5", "0", "out.span.bit", "2", "32", "selective"]
+    assert (try parse_solve_bit_args(bad_zero_x)).is_err()
+}
+
+test "solve_volume_bit handles odd x widths, padding bit masking, z=1, all-0, and all-1" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("pore_bit_odd_")?
+        defer {
+            let _ = try tmp.close()
+        }
+        let base_dir = tmp.path()
+        let methods: Vec<SolveMethod> = [
+            SolveMethod.Selective,
+            SolveMethod.Adaptive,
+            SolveMethod.Recompute,
+            SolveMethod.AllRuns,
+        ]
+        let widths: Vec<u64> = [1, 7, 63, 64, 65, 129]
+
+        for x_dim in widths {
+            let y_dim: u64 = 2
+            let z_dim: u64 = 2
+            let nvox = z_dim * y_dim * x_dim
+
+            // All-zero with non-zero garbage padding bits in input!
+            let z_mask = Vec.filled<u8>(nvox, 0)
+            let z_bit = pack_u8_to_bit(z_mask, z_dim, y_dim, x_dim, true)
+            let in_z = std.path.join(base_dir, "all0.bit")
+            let out_z = std.path.join(base_dir, "all0.span.bit")
+            std.sys.Fs.write(in_z, z_bit)?
+            for m in methods {
+                let s = solve_volume_bit(SolveConfig {
+                    input_path: in_z.clone()
+                    z_dim: z_dim
+                    y_dim: y_dim
+                    x_dim: x_dim
+                    output_path: out_z.clone()
+                    workers: 2
+                    depth: 1
+                    method: m
+                })?
+                assert s.foreground == 0
+                assert s.spanning == 0
+                assert s.spanning_networks == 0
+                let got = std.sys.Fs.read(out_z)?
+                assert_bit_output_matches_u8(z_bit, got, z_mask, z_dim, y_dim, x_dim)
+            }
+
+            // All-one with non-zero garbage padding bits in input!
+            let o_mask = Vec.filled<u8>(nvox, 1)
+            let o_exp = Vec.filled<u8>(nvox, 2)
+            let o_bit = pack_u8_to_bit(o_mask, z_dim, y_dim, x_dim, true)
+            let in_o = std.path.join(base_dir, "all1.bit")
+            let out_o = std.path.join(base_dir, "all1.span.bit")
+            std.sys.Fs.write(in_o, o_bit)?
+            for m in methods {
+                let s = solve_volume_bit(SolveConfig {
+                    input_path: in_o.clone()
+                    z_dim: z_dim
+                    y_dim: y_dim
+                    x_dim: x_dim
+                    output_path: out_o.clone()
+                    workers: 2
+                    depth: 1
+                    method: m
+                })?
+                assert s.foreground == nvox
+                assert s.spanning == nvox
+                assert s.spanning_networks == 1
+                let got = std.sys.Fs.read(out_o)?
+                assert_bit_output_matches_u8(o_bit, got, o_exp, z_dim, y_dim, x_dim)
+            }
+        }
+
+        // Z = 1 single-plane mixed volume with X = 65 and dirty padding bits
+        let x1: u64 = 65
+        let m1 = Vec.filled<u8>(x1, 0)
+        let e1 = Vec.filled<u8>(x1, 0)
+        m1[0] = 1
+        e1[0] = 2
+        m1[63] = 1
+        e1[63] = 2
+        m1[64] = 1
+        e1[64] = 2
+        let b1 = pack_u8_to_bit(m1, 1, 1, x1, true)
+        let in_z1 = std.path.join(base_dir, "z1.bit")
+        let out_z1 = std.path.join(base_dir, "z1.span.bit")
+        std.sys.Fs.write(in_z1, b1)?
+        for m in methods {
+            let s = solve_volume_bit(SolveConfig {
+                input_path: in_z1.clone()
+                z_dim: 1
+                y_dim: 1
+                x_dim: x1
+                output_path: out_z1.clone()
+                workers: 2
+                depth: 1
+                method: m
+            })?
+            assert s.foreground == 3
+            assert s.spanning == 3
+            assert s.spanning_networks == 2
+            let got = std.sys.Fs.read(out_z1)?
+            assert_bit_output_matches_u8(b1, got, e1, 1, 1, x1)
+        }
+    }
+}
+
+test "solve_volume_bit enforces 6-connectivity on diagonals, checkerboards, and multi-slab u-turns" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("pore_bit_conn_")?
+        defer {
+            let _ = try tmp.close()
+        }
+        let base_dir = tmp.path()
+        let methods: Vec<SolveMethod> = [
+            SolveMethod.Selective,
+            SolveMethod.Adaptive,
+            SolveMethod.Recompute,
+            SolveMethod.AllRuns,
+        ]
+
+        // Case 1: Diagonals across 64-bit word boundary (x=63/64) must NOT connect
+        let dz: u64 = 2
+        let dy: u64 = 2
+        let dx: u64 = 65
+        let dplane = dy * dx
+        let dmask = Vec.filled<u8>(dz * dplane, 0)
+        let dexp = Vec.filled<u8>(dz * dplane, 0)
+        // Diagonal in xz at x=63 (z=0, y=0) and x=64 (z=1, y=0) -> NOT spanning!
+        dmask[63] = 1
+        dexp[63] = 1
+        dmask[dplane + 64] = 1
+        dexp[dplane + 64] = 1
+        // Diagonal in yz at x=10 (z=0, y=0) and (z=1, y=1) -> NOT spanning!
+        dmask[10] = 1
+        dexp[10] = 1
+        dmask[dplane + dx + 10] = 1
+        dexp[dplane + dx + 10] = 1
+        // True 6-connected bridge at x=0, y=1, z=0..2 -> SPANNING!
+        dmask[dx + 0] = 1
+        dexp[dx + 0] = 2
+        dmask[dplane + dx + 0] = 1
+        dexp[dplane + dx + 0] = 2
+
+        let dbit = pack_u8_to_bit(dmask, dz, dy, dx, true)
+        let in_d = std.path.join(base_dir, "diag.bit")
+        let out_d = std.path.join(base_dir, "diag.span.bit")
+        std.sys.Fs.write(in_d, dbit)?
+        for m in methods {
+            let s = solve_volume_bit(SolveConfig {
+                input_path: in_d.clone()
+                z_dim: dz
+                y_dim: dy
+                x_dim: dx
+                output_path: out_d.clone()
+                workers: 2
+                depth: 1
+                method: m
+            })?
+            assert s.foreground == 6
+            assert s.spanning == 2
+            assert s.spanning_networks == 1
+            let got = std.sys.Fs.read(out_d)?
+            assert_bit_output_matches_u8(dbit, got, dexp, dz, dy, dx)
+        }
+
+        // Case 2: Multi-slab U-turn (8 x 5 x 129) crossing x=63/64, x=127/128, and slab boundaries
+        let uz: u64 = 8
+        let uy: u64 = 5
+        let ux: u64 = 129
+        let uplane = uy * ux
+        let umask = Vec.filled<u8>(uz * uplane, 0)
+        let uexp = Vec.filled<u8>(uz * uplane, 0)
+        for z in 0..5 {
+            umask[z * uplane + 0] = 1
+            uexp[z * uplane + 0] = 2
+        }
+        for x in 0..70 {
+            umask[4 * uplane + x] = 1
+            uexp[4 * uplane + x] = 2
+        }
+        for z in 1..5 {
+            umask[z * uplane + 69] = 1
+            uexp[z * uplane + 69] = 2
+        }
+        for x in 69..129 {
+            umask[1 * uplane + x] = 1
+            uexp[1 * uplane + x] = 2
+        }
+        for z in 1..8 {
+            umask[z * uplane + 128] = 1
+            uexp[z * uplane + 128] = 2
+        }
+        // Second independent spanning path at y=4, x=63..65
+        for z in 0..8 {
+            umask[z * uplane + 4 * ux + 63] = 1
+            uexp[z * uplane + 4 * ux + 63] = 2
+            umask[z * uplane + 4 * ux + 64] = 1
+            uexp[z * uplane + 4 * ux + 64] = 2
+        }
+        // Isolated non-spanning run crossing x=63/64
+        for x in 60..68 {
+            umask[3 * uplane + 2 * ux + x] = 1
+            uexp[3 * uplane + 2 * ux + x] = 1
+        }
+
+        let exp_fg: u64 = 0
+        let exp_span: u64 = 0
+        for i in 0..uexp.len() {
+            if uexp[i] > 0 {
+                exp_fg += 1
+            }
+            if uexp[i] == 2 {
+                exp_span += 1
+            }
+        }
+
+        let ubit = pack_u8_to_bit(umask, uz, uy, ux, true)
+        let in_u = std.path.join(base_dir, "uturn.bit")
+        let out_u = std.path.join(base_dir, "uturn.span.bit")
+        std.sys.Fs.write(in_u, ubit)?
+        let depths: Vec<u64> = [1, 2, 3, 64]
+        for d in depths {
+            for m in methods {
+                let s = solve_volume_bit(SolveConfig {
+                    input_path: in_u.clone()
+                    z_dim: uz
+                    y_dim: uy
+                    x_dim: ux
+                    output_path: out_u.clone()
+                    workers: 3
+                    depth: d
+                    method: m
+                })?
+                assert s.foreground == exp_fg
+                assert s.spanning == exp_span
+                assert s.spanning_networks == 2
+                let got = std.sys.Fs.read(out_u)?
+                assert_bit_output_matches_u8(ubit, got, uexp, uz, uy, ux)
+            }
+        }
+
+        // Case 3: 3D checkerboard (8 x 8 x 65) triggers adaptive recompute with 0 retained bytes
+        let cz: u64 = 8
+        let cy: u64 = 8
+        let cx: u64 = 65
+        let cmask = Vec.filled<u8>(cz * cy * cx, 0)
+        for z in 0..cz {
+            for y in 0..cy {
+                for x in 0..cx {
+                    if (z + y + x) % 2 == 1 {
+                        cmask[(z * cy + y) * cx + x] = 1
+                    }
+                }
+            }
+        }
+        let cbit = pack_u8_to_bit(cmask, cz, cy, cx, true)
+        let in_c = std.path.join(base_dir, "checker.bit")
+        let out_c_sel = std.path.join(base_dir, "checker_sel.span.bit")
+        let out_c_adp = std.path.join(base_dir, "checker_adp.span.bit")
+        std.sys.Fs.write(in_c, cbit)?
+
+        let s_sel = solve_volume_bit(SolveConfig {
+            input_path: in_c.clone()
+            z_dim: cz
+            y_dim: cy
+            x_dim: cx
+            output_path: out_c_sel.clone()
+            workers: 2
+            depth: 4
+            method: SolveMethod.Selective
+        })?
+        let s_adp = solve_volume_bit(SolveConfig {
+            input_path: in_c.clone()
+            z_dim: cz
+            y_dim: cy
+            x_dim: cx
+            output_path: out_c_adp.clone()
+            workers: 2
+            depth: 4
+            method: SolveMethod.Adaptive
+        })?
+        assert s_adp.slabs == 2
+        assert s_adp.adaptive_recompute_slabs == 2
+        assert s_adp.retained_run_bytes == 0
+        assert s_sel.retained_run_bytes > 0
+        assert s_adp.foreground == s_sel.foreground
+        assert s_adp.spanning == 0 && s_sel.spanning == 0
+        let g_sel = std.sys.Fs.read(out_c_sel)?
+        let g_adp = std.sys.Fs.read(out_c_adp)?
+        assert_bit_output_matches_u8(cbit, g_sel, cmask, cz, cy, cx)
+        assert_bit_output_matches_u8(cbit, g_adp, cmask, cz, cy, cx)
+    }
+}
+
+test "solve_volume_bit wide x>65535 fallback and safety guards work" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("pore_bit_guard_")?
+        defer {
+            let _ = try tmp.close()
+        }
+        let base_dir = tmp.path()
+
+        // Wide X = 65537 (exercises wide u64 fallback path!)
+        let wx: u64 = 65537
+        let w_words = (wx + 63) / BITS_PER_WORD
+        let w_bytes = w_words * BYTES_PER_WORD
+        let w_in = Vec.filled<u8>(w_bytes, 0)
+        let w_mut = w_in.items.slice_mut(0, w_bytes)
+        // Set bit 0, bit 65535, bit 65536, plus dirty padding bits in last word
+        std.bytes.store_u64_le_slice(mut w_mut, 0, 1u64)
+        std.bytes.store_u64_le_slice(mut w_mut, (w_words - 2) << 3, 1u64 << 63)
+        std.bytes.store_u64_le_slice(mut w_mut, (w_words - 1) << 3, U64_ALL_ONES)
+        let in_w = std.path.join(base_dir, "wide.bit")
+        let out_w = std.path.join(base_dir, "wide.span.bit")
+        std.sys.Fs.write(in_w, w_in)?
+        let sw = solve_volume_bit(SolveConfig {
+            input_path: in_w.clone()
+            z_dim: 1
+            y_dim: 1
+            x_dim: wx
+            output_path: out_w.clone()
+            workers: 1
+            depth: 1
+            method: SolveMethod.Selective
+        })?
+        assert sw.foreground == 3
+        assert sw.spanning == 3
+        assert sw.spanning_networks == 2
+        let w_out = std.sys.Fs.read(out_w)?
+        assert std.bytes.load_u64_le(w_out, (w_words - 1) << 3) == 1u64
+
+        // Guard 1: Same input/output path rejected
+        let same_res = try solve_volume_bit(SolveConfig {
+            input_path: in_w.clone()
+            z_dim: 1
+            y_dim: 1
+            x_dim: wx
+            output_path: in_w.clone()
+            workers: 1
+            depth: 1
+            method: SolveMethod.Selective
+        })
+        match same_res {
+            std.Result.Err { error } => assert error == KernelError.BadArgs
+            std.Result.Ok { .. } => assert false
+        }
+
+        // Guard 2: Input size mismatch rejected
+        let bad_sz = try solve_volume_bit(SolveConfig {
+            input_path: in_w.clone()
+            z_dim: 2
+            y_dim: 1
+            x_dim: wx
+            output_path: out_w.clone()
+            workers: 1
+            depth: 1
+            method: SolveMethod.Selective
+        })
+        match bad_sz {
+            std.Result.Err { error } => assert error == KernelError.BadInputSize
+            std.Result.Ok { .. } => assert false
+        }
+
+        // Guard 3: workers > 256 rejected
+        let bad_w = try solve_volume_bit(SolveConfig {
+            input_path: in_w.clone()
+            z_dim: 1
+            y_dim: 1
+            x_dim: wx
+            output_path: out_w.clone()
+            workers: 257
+            depth: 1
+            method: SolveMethod.Selective
+        })
+        match bad_w {
+            std.Result.Err { error } => assert error == KernelError.BadArgs
+            std.Result.Ok { .. } => assert false
+        }
+
+        // Guard 4: Pass-2 recompute drift guard rejects component count mutation
+        let in_m = std.path.join(base_dir, "mutated.bit")
+        let out_m = std.path.join(base_dir, "mutated.span.bit")
+        let mut_buf = Vec.filled<u8>(8, 0)
+        // 3 isolated bits (0, 2, 4) -> 3 components
+        let mut_slice = mut_buf.items.slice_mut(0, 8)
+        std.bytes.store_u64_le_slice(mut mut_slice, 0, 0b10101u64)
+        std.sys.Fs.write(in_m, mut_buf)?
+        std.sys.Fs.write(out_m, Vec.filled<u8>(8, 0))?
+        let in_fd = std.sys.Fs.open(in_m, std.sys.OpenHow.Read)?
+        defer {
+            std.sys.Fs.close_quiet(move in_fd)
+        }
+        let out_fd = std.sys.Fs.open(out_m, std.sys.OpenHow.ReadWriteCreate)?
+        defer {
+            std.sys.Fs.close_quiet(move out_fd)
+        }
+        let slab = SlabMeta {
+            slab_start: 0
+            slab_bytes: 8
+            z_dim: 1
+            base: 0
+            num_components: 1
+            dominant: 0
+            payload: SlabPayload.Recompute
+            foreground: 1
+        }
+        let accepted: Vec<u8> = [0, 1]
+        let drift_res = try render_slab_bit_pass2(
+            in_fd.borrow().raw_fd(),
+            out_fd.borrow().raw_fd(),
+            slab,
+            1,
+            5,
+            accepted,
+        )
+        match drift_res {
+            std.Result.Err { error } => assert error == KernelError.IoFailure
+            std.Result.Ok { .. } => assert false
+        }
+    }
+}

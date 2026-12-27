@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.DS_Store
+pore-kernel
+metal/pore-metal
+metal/libpore_metal.dylib
+viewer/node_modules/
+data/
+out/
+.audit/

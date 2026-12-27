@@ -1,0 +1,418 @@
+namespace kernel
+
+const BIT_PASS2_CHUNK_TARGET: u64 = 524288
+
+@inline(always)
+@overflow(wrap)
+priv fn set_bit_run(mut dst: [u8], rel_s: u64, rel_e: u64) {
+    let w0 = rel_s >> 6
+    let b0 = rel_s & 63
+    let last_bit = rel_e - 1
+    let w1 = last_bit >> 6
+    let b1 = last_bit & 63
+    let m0 = U64_ALL_ONES << b0
+    let m1 = U64_ALL_ONES >> (63 - b1)
+    if w0 == w1 {
+        let at = w0 << 3
+        let cur = std.bytes.load_u64_le(dst, at)
+        std.bytes.store_u64_le_slice(mut dst, at, cur | (m0 & m1))
+        return
+    }
+    let at0 = w0 << 3
+    let cur0 = std.bytes.load_u64_le(dst, at0)
+    std.bytes.store_u64_le_slice(mut dst, at0, cur0 | m0)
+    let w = w0 + 1
+    while w < w1 {
+        std.bytes.store_u64_le_slice(mut dst, w << 3, U64_ALL_ONES)
+        w += 1
+    }
+    let at1 = w1 << 3
+    let cur1 = std.bytes.load_u64_le(dst, at1)
+    std.bytes.store_u64_le_slice(mut dst, at1, cur1 | m1)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn clear_bit_run(mut dst: [u8], rel_s: u64, rel_e: u64) {
+    let w0 = rel_s >> 6
+    let b0 = rel_s & 63
+    let last_bit = rel_e - 1
+    let w1 = last_bit >> 6
+    let b1 = last_bit & 63
+    let m0 = U64_ALL_ONES << b0
+    let m1 = U64_ALL_ONES >> (63 - b1)
+    if w0 == w1 {
+        let at = w0 << 3
+        let cur = std.bytes.load_u64_le(dst, at)
+        std.bytes.store_u64_le_slice(mut dst, at, cur & ((m0 & m1) ^ U64_ALL_ONES))
+        return
+    }
+    let at0 = w0 << 3
+    let cur0 = std.bytes.load_u64_le(dst, at0)
+    std.bytes.store_u64_le_slice(mut dst, at0, cur0 & (m0 ^ U64_ALL_ONES))
+    let w = w0 + 1
+    while w < w1 {
+        std.bytes.store_u64_le_slice(mut dst, w << 3, 0)
+        w += 1
+    }
+    let at1 = w1 << 3
+    let cur1 = std.bytes.load_u64_le(dst, at1)
+    std.bytes.store_u64_le_slice(mut dst, at1, cur1 & (m1 ^ U64_ALL_ONES))
+}
+
+@inline
+@overflow(wrap)
+priv fn mask_chunk_tail_bits(mut dst: [u8], row_bytes: u64, tail_mask: u64) {
+    if tail_mask == U64_ALL_ONES {
+        return
+    }
+    let pad_mask = tail_mask ^ U64_ALL_ONES
+    let last_w_off = row_bytes - BYTES_PER_WORD
+    let n = dst.len
+    let roff: u64 = 0
+    while roff + row_bytes <= n {
+        let at = roff + last_w_off
+        let cur = std.bytes.load_u64_le(dst, at)
+        if (cur & pad_mask) != 0 {
+            std.bytes.store_u64_le_slice(mut dst, at, cur & tail_mask)
+        }
+        roff += row_bytes
+    }
+}
+
+priv fn bit_pass2_chunk_cap(slab_bytes: u64, row_bytes: u64) -> u64 {
+    if slab_bytes <= BIT_PASS2_CHUNK_TARGET {
+        return slab_bytes
+    }
+    let rows_per_chunk = BIT_PASS2_CHUNK_TARGET / row_bytes
+    let cap = if rows_per_chunk == 0 { row_bytes } else { rows_per_chunk * row_bytes }
+    if cap > slab_bytes { slab_bytes } else { cap }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn render_slab_bit_recompute(
+    in_fd: i32,
+    out_fd: i32,
+    slab: SlabMeta,
+    y_dim: u64,
+    x_dim: u64,
+    accepted: [u8],
+    keep: bool,
+    chunk_cap: u64,
+    mut buf: std.bytes.Bytes,
+    t_start: u64,
+) -> Pass2Stats needs { std.sys.Fs } fails { KernelError } {
+    let base = slab.base.to_u64()
+    let w_words = (x_dim + 63) / BITS_PER_WORD
+    let row_bytes = w_words * BYTES_PER_WORD
+    let row_bits = w_words * BITS_PER_WORD
+    if buf.len() < chunk_cap {
+        buf.clear()
+        buf.resize(chunk_cap, 0)
+    }
+    if x_dim <= BIT_COMPACT_MAX_X {
+        let res = label_slab_bit_compact_stream(in_fd, slab.slab_start, slab.z_dim, y_dim, x_dim, false)?
+        if res.num_components != slab.num_components || base + res.num_components.to_u64() >= accepted.len {
+            fail .IoFailure
+        }
+        let xl_v = res.run_xlen.view_of()
+        let comps_v = res.run_comp.view_of()
+        let roff_v = res.row_off.view_of()
+        let fg: u64 = 0
+        let span: u64 = 0
+        let corr: u64 = 0
+        let write_ns: u64 = 0
+        let off: u64 = 0
+        let row_cursor: u64 = 0
+        while off < slab.slab_bytes {
+            let rem = slab.slab_bytes - off
+            let clen = if rem < chunk_cap { rem } else { chunk_cap }
+            let chunk_rows = clen / row_bytes
+            let dst = buf.slice_mut(0, clen)
+            fill_bytes_simd(mut dst, 0)
+            let r_bit_base: u64 = 0
+            for cr in 0..chunk_rows {
+                let r = row_cursor + cr
+                let rb = roff_v[r].to_u64()
+                let re = roff_v[r + 1].to_u64()
+                for i in rb..re {
+                    let xl = xl_v[i]
+                    let x0_u32 = xl & MASK16_ALL_ONES
+                    let x0 = x0_u32.to_u64()
+                    let ln = ((xl >> 16) - x0_u32).to_u64()
+                    let rc = comps_v[i].to_u64()
+                    let is_span = accepted[base + rc] != 0
+                    fg += ln
+                    if is_span {
+                        set_bit_run(mut dst, r_bit_base + x0, r_bit_base + x0 + ln)
+                        span += ln
+                    }
+                    if is_span != keep {
+                        corr += ln
+                    }
+                }
+                r_bit_base += row_bits
+            }
+            let tw0 = std.perf.now_ns()
+            pwrite_all(out_fd, buf.view_range(0, clen), slab.slab_start + off)?
+            write_ns += std.perf.now_ns() - tw0
+            off += clen
+            row_cursor += chunk_rows
+        }
+        return finish_pass2_stats(fg, span, corr, write_ns, t_start)
+    }
+
+    let res = label_slab_bit_wide_stream(in_fd, slab.slab_start, slab.z_dim, y_dim, x_dim, false)?
+    if res.num_components != slab.num_components || base + res.num_components.to_u64() >= accepted.len {
+        fail .IoFailure
+    }
+    let nruns = res.run_span.len()
+    let spans_v = res.run_span.view_of()
+    let comps_v = res.run_comp.view_of()
+    let r_idx: u64 = 0
+    let fg: u64 = 0
+    let span: u64 = 0
+    let corr: u64 = 0
+    let write_ns: u64 = 0
+    let off: u64 = 0
+    while off < slab.slab_bytes {
+        let rem = slab.slab_bytes - off
+        let clen = if rem < chunk_cap { rem } else { chunk_cap }
+        let chunk_end = off + clen
+        let bit_off = off << 3
+        let bit_end = chunk_end << 3
+        let dst = buf.slice_mut(0, clen)
+        fill_bytes_simd(mut dst, 0)
+        while r_idx < nruns {
+            let sp = spans_v[r_idx]
+            let rs = sp.to_u32().to_u64()
+            if rs >= bit_end {
+                break
+            }
+            let rl = (sp >> 32).to_u32().to_u64()
+            let re = rs + rl
+            let rc = comps_v[r_idx].to_u64()
+            let is_span = accepted[base + rc] != 0
+            let ov_s = if rs > bit_off { rs } else { bit_off }
+            let ov_e = if re < bit_end { re } else { bit_end }
+            let ov_len = ov_e - ov_s
+            fg += ov_len
+            if is_span {
+                set_bit_run(mut dst, ov_s - bit_off, ov_e - bit_off)
+                span += ov_len
+            }
+            if is_span != keep {
+                corr += ov_len
+            }
+            if re <= bit_end {
+                r_idx += 1
+            } else {
+                break
+            }
+        }
+        let tw0 = std.perf.now_ns()
+        pwrite_all(out_fd, buf.view_range(0, clen), slab.slab_start + off)?
+        write_ns += std.perf.now_ns() - tw0
+        off = chunk_end
+    }
+    finish_pass2_stats(fg, span, corr, write_ns, t_start)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn render_slab_bit_raw_runs(
+    in_fd: i32,
+    out_fd: i32,
+    slab: SlabMeta,
+    row_bytes: u64,
+    tail_mask: u64,
+    raw_span_v: [u64],
+    raw_comp_v: [u32],
+    accepted: [u8],
+    keep: bool,
+    chunk_cap: u64,
+    mut buf: std.bytes.Bytes,
+    t_start: u64,
+) -> Pass2Stats needs { std.sys.Fs } fails { KernelError } {
+    let base = slab.base.to_u64()
+    if !keep && buf.len() < chunk_cap {
+        buf.clear()
+        buf.resize(chunk_cap, 0)
+    }
+    let nruns = raw_span_v.len
+    let r_idx: u64 = 0
+    let corr: u64 = 0
+    let write_ns: u64 = 0
+    let off: u64 = 0
+    while off < slab.slab_bytes {
+        let rem = slab.slab_bytes - off
+        let clen = if rem < chunk_cap { rem } else { chunk_cap }
+        let chunk_end = off + clen
+        let bit_off = off << 3
+        let bit_end = chunk_end << 3
+        if keep {
+            pread_exact(in_fd, mut buf, slab.slab_start + off, clen)?
+        }
+        let dst = buf.slice_mut(0, clen)
+        if keep {
+            mask_chunk_tail_bits(mut dst, row_bytes, tail_mask)
+        } else {
+            fill_bytes_simd(mut dst, 0)
+        }
+        while r_idx < nruns {
+            let sp = raw_span_v[r_idx]
+            let rs = sp.to_u32().to_u64()
+            if rs >= bit_end {
+                break
+            }
+            let rl = (sp >> 32).to_u32().to_u64()
+            let re = rs + rl
+            let rc = raw_comp_v[r_idx].to_u64()
+            let is_span = accepted[base + rc] != 0
+            if is_span != keep {
+                let ov_s = if rs > bit_off { rs } else { bit_off }
+                let ov_e = if re < bit_end { re } else { bit_end }
+                if keep {
+                    clear_bit_run(mut dst, ov_s - bit_off, ov_e - bit_off)
+                } else {
+                    set_bit_run(mut dst, ov_s - bit_off, ov_e - bit_off)
+                }
+                corr += ov_e - ov_s
+            }
+            if re <= bit_end {
+                r_idx += 1
+            } else {
+                break
+            }
+        }
+        let tw0 = std.perf.now_ns()
+        pwrite_all(out_fd, buf.view_range(0, clen), slab.slab_start + off)?
+        write_ns += std.perf.now_ns() - tw0
+        off = chunk_end
+    }
+    let span = if keep { slab.foreground - corr } else { corr }
+    finish_pass2_stats(slab.foreground, span, corr, write_ns, t_start)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn render_slab_bit_packed(
+    in_fd: i32,
+    out_fd: i32,
+    slab: SlabMeta,
+    row_bytes: u64,
+    tail_mask: u64,
+    packed: [u8],
+    accepted: [u8],
+    keep: bool,
+    chunk_cap: u64,
+    mut buf: std.bytes.Bytes,
+    t_start: u64,
+) -> Pass2Stats needs { std.sys.Fs } fails { KernelError } {
+    let base = slab.base.to_u64()
+    if !keep && buf.len() < chunk_cap {
+        buf.clear()
+        buf.resize(chunk_cap, 0)
+    }
+    let pcur: u64 = 0
+    let prev_start: u32 = 0
+    let cur_run = decode_next_varint_run(packed, mut pcur, mut prev_start)
+    let corr: u64 = 0
+    let write_ns: u64 = 0
+    let off: u64 = 0
+    while off < slab.slab_bytes {
+        let rem = slab.slab_bytes - off
+        let clen = if rem < chunk_cap { rem } else { chunk_cap }
+        let chunk_end = off + clen
+        let bit_off = off << 3
+        let bit_end = chunk_end << 3
+        if keep {
+            pread_exact(in_fd, mut buf, slab.slab_start + off, clen)?
+        }
+        let dst = buf.slice_mut(0, clen)
+        if keep {
+            mask_chunk_tail_bits(mut dst, row_bytes, tail_mask)
+        } else {
+            fill_bytes_simd(mut dst, 0)
+        }
+        while true {
+            let .Some(run) = cur_run else { break }
+            if run.start >= bit_end {
+                break
+            }
+            let re = run.start + run.len
+            let is_span = accepted[base + run.comp] != 0
+            if is_span != keep {
+                let ov_s = if run.start > bit_off { run.start } else { bit_off }
+                let ov_e = if re < bit_end { re } else { bit_end }
+                if keep {
+                    clear_bit_run(mut dst, ov_s - bit_off, ov_e - bit_off)
+                } else {
+                    set_bit_run(mut dst, ov_s - bit_off, ov_e - bit_off)
+                }
+                corr += ov_e - ov_s
+            }
+            if re <= bit_end {
+                cur_run = decode_next_varint_run(packed, mut pcur, mut prev_start)
+            } else {
+                break
+            }
+        }
+        let tw0 = std.perf.now_ns()
+        pwrite_all(out_fd, buf.view_range(0, clen), slab.slab_start + off)?
+        write_ns += std.perf.now_ns() - tw0
+        off = chunk_end
+    }
+    let span = if keep { slab.foreground - corr } else { corr }
+    finish_pass2_stats(slab.foreground, span, corr, write_ns, t_start)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn render_slab_bit_pass2_buf(
+    in_fd: i32,
+    out_fd: i32,
+    slab: SlabMeta,
+    y_dim: u64,
+    x_dim: u64,
+    accepted: [u8],
+    mut buf: std.bytes.Bytes,
+) -> Pass2Stats needs { std.sys.Fs } fails { KernelError } {
+    let t_start = std.perf.now_ns()
+    let base = slab.base.to_u64()
+    let keep = if slab.dominant == 0 {
+        false
+    } else {
+        accepted[base + slab.dominant.to_u64()] != 0
+    }
+    let w_words = (x_dim + 63) / BITS_PER_WORD
+    let row_bytes = w_words * BYTES_PER_WORD
+    let tail_mask = compute_tail_mask(x_dim)
+    let chunk_cap = bit_pass2_chunk_cap(slab.slab_bytes, row_bytes)
+    match slab.payload {
+        SlabPayload.Recompute => render_slab_bit_recompute(
+            in_fd, out_fd, slab, y_dim, x_dim, accepted, keep, chunk_cap, mut buf, t_start,
+        )?
+        SlabPayload.RawRuns { span, comp } => render_slab_bit_raw_runs(
+            in_fd, out_fd, slab, row_bytes, tail_mask, span.view_of(), comp.view_of(), accepted, keep, chunk_cap, mut buf, t_start,
+        )?
+        SlabPayload.Packed { bytes } => render_slab_bit_packed(
+            in_fd, out_fd, slab, row_bytes, tail_mask, bytes.view_of(), accepted, keep, chunk_cap, mut buf, t_start,
+        )?
+    }
+}
+
+priv fn render_slab_bit_pass2(
+    in_fd: i32,
+    out_fd: i32,
+    slab: SlabMeta,
+    y_dim: u64,
+    x_dim: u64,
+    accepted: [u8],
+) -> Pass2Stats needs { std.sys.Fs } fails { KernelError } {
+    let w_words = (x_dim + 63) / BITS_PER_WORD
+    let row_bytes = w_words * BYTES_PER_WORD
+    let buf = std.bytes.Bytes.with_capacity(bit_pass2_chunk_cap(slab.slab_bytes, row_bytes))
+    render_slab_bit_pass2_buf(in_fd, out_fd, slab, y_dim, x_dim, accepted, mut buf)?
+}

@@ -1,0 +1,605 @@
+namespace kernel
+
+@derive(Copy)
+priv struct DecodedRun {
+    pub start: u64
+    pub len: u64
+    pub comp: u64
+}
+
+@inline
+@overflow(wrap)
+priv fn uf_find(mut parent: [u32], start: u32) -> u32 {
+    let x = start
+    let p = parent[x.to_u64()]
+    while p != x {
+        let gp = parent[p.to_u64()]
+        if gp == p {
+            return p
+        }
+        parent[x.to_u64()] = gp
+        x = gp
+        p = parent[x.to_u64()]
+    }
+    x
+}
+
+@inline
+@overflow(wrap)
+priv fn uf_union(mut parent: [u32], a: u32, b: u32) {
+    let ra = uf_find(mut parent, a)
+    let rb = uf_find(mut parent, b)
+    if ra < rb {
+        parent[rb.to_u64()] = ra
+    } else if rb < ra {
+        parent[ra.to_u64()] = rb
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn union_row_overlaps_packed(
+    run_span: [u64],
+    mut parent: [u32],
+    cur_begin: u64,
+    cur_end: u64,
+    cur_base: u32,
+    nbr_begin: u64,
+    nbr_end: u64,
+    nbr_base: u32,
+) {
+    let c_spans = run_span[cur_begin..cur_end]
+    let n_spans = run_span[nbr_begin..nbr_end]
+    let cn = c_spans.len
+    let nn = n_spans.len
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < cn && j < nn {
+        let csp = c_spans[i]
+        let cur_x0 = csp.to_u32() - cur_base
+        let cur_x1 = cur_x0 + (csp >> 32).to_u32()
+        let nsp = n_spans[j]
+        let nbr_x0 = nsp.to_u32() - nbr_base
+        let nbr_x1 = nbr_x0 + (nsp >> 32).to_u32()
+        if cur_x1 <= nbr_x0 {
+            i += 1
+        } else if nbr_x1 <= cur_x0 {
+            j += 1
+        } else {
+            uf_union(mut parent, (cur_begin + i).to_u32(), (nbr_begin + j).to_u32())
+            if cur_x1 < nbr_x1 {
+                i += 1
+            } else if nbr_x1 < cur_x1 {
+                j += 1
+            } else {
+                i += 1
+                j += 1
+            }
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn push_run(
+    row_base_u32: u32,
+    run_start: u64,
+    run_len: u32,
+    mut run_span: Vec<u64>,
+    mut parent: Vec<u32>,
+) {
+    let idx = parent.len().to_u32()
+    let st = row_base_u32 + run_start.to_u32()
+    run_span.push(st.to_u64() | (run_len.to_u64() << 32))
+    parent.push(idx)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn emit_mask16_packed(
+    mask: u32,
+    pos: u64,
+    row_base_u32: u32,
+    mut in_run: bool,
+    mut run_start: u64,
+    mut run_span: Vec<u64>,
+    mut parent: Vec<u32>,
+) {
+    if mask == 0 {
+        if in_run {
+            push_run(row_base_u32, run_start, (pos - run_start).to_u32(), mut run_span, mut parent)
+            in_run = false
+        }
+        return
+    }
+    if mask == MASK16_ALL_ONES {
+        if !in_run {
+            run_start = pos
+            in_run = true
+        }
+        return
+    }
+    let bit: u32 = 0
+    if in_run {
+        let ones = std.u32.trailing_zeros(mask ^ U32_ALL_ONES)
+        let end_pos = pos + ones.to_u64()
+        push_run(row_base_u32, run_start, (end_pos - run_start).to_u32(), mut run_span, mut parent)
+        in_run = false
+        bit = ones
+    }
+    let rem = mask >> bit
+    while rem != 0 {
+        let zeros = std.u32.trailing_zeros(rem)
+        bit += zeros
+        let shifted = mask >> bit
+        let ones = std.u32.trailing_zeros(shifted ^ U32_ALL_ONES)
+        run_start = pos + bit.to_u64()
+        if bit + ones >= 16 {
+            in_run = true
+            break
+        }
+        push_run(row_base_u32, run_start, ones, mut run_span, mut parent)
+        bit += ones
+        rem = mask >> bit
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn scan_row_simd_packed(
+    row: [u8],
+    row_base_u32: u32,
+    mut run_span: Vec<u64>,
+    mut parent: Vec<u32>,
+) fails { KernelError } {
+    let n = row.len
+    let v_one = std.simd.u8x16.splat(VOXEL_NON_SPANNING)
+    let max_v = std.simd.u8x16.splat(VOXEL_BG)
+    let pos: u64 = 0
+    let in_run = false
+    let run_start: u64 = 0
+
+    while pos + 32 <= n {
+        let v0 = std.simd.u8x16.load_slice(row, pos)
+        let v1 = std.simd.u8x16.load_slice(row, pos + 16)
+        let any_v = v0 | v1
+        max_v = max_v | any_v
+        if std.simd.u8x16.reduce_add(any_v) == 0 {
+            if in_run {
+                push_run(row_base_u32, run_start, (pos - run_start).to_u32(), mut run_span, mut parent)
+                in_run = false
+            }
+            pos += 32
+            continue
+        }
+        let m0 = std.simd.boolx16.bitmask(v0 == v_one)
+        emit_mask16_packed(m0, pos, row_base_u32, mut in_run, mut run_start, mut run_span, mut parent)
+        let m1 = std.simd.boolx16.bitmask(v1 == v_one)
+        emit_mask16_packed(m1, pos + 16, row_base_u32, mut in_run, mut run_start, mut run_span, mut parent)
+        pos += 32
+    }
+
+    while pos + 16 <= n {
+        let v = std.simd.u8x16.load_slice(row, pos)
+        max_v = max_v | v
+        let m = std.simd.boolx16.bitmask(v == v_one)
+        emit_mask16_packed(m, pos, row_base_u32, mut in_run, mut run_start, mut run_span, mut parent)
+        pos += 16
+    }
+
+    if std.simd.boolx16.bitmask(max_v > v_one) != 0 {
+        fail .BadVoxel
+    }
+
+    while pos < n {
+        let b = row[pos]
+        if b == VOXEL_BG {
+            if in_run {
+                push_run(row_base_u32, run_start, (pos - run_start).to_u32(), mut run_span, mut parent)
+                in_run = false
+            }
+        } else if b == VOXEL_NON_SPANNING {
+            if !in_run {
+                run_start = pos
+                in_run = true
+            }
+        } else {
+            fail .BadVoxel
+        }
+        pos += 1
+    }
+
+    if in_run {
+        push_run(row_base_u32, run_start, (n - run_start).to_u32(), mut run_span, mut parent)
+    }
+}
+
+@overflow(wrap)
+priv fn double_bytes_simd(mut dst: [u8]) {
+    let n = dst.len
+    let i: u64 = 0
+    while i + 64 <= n {
+        let v0 = std.simd.u8x16.load_slice(dst, i)
+        let v1 = std.simd.u8x16.load_slice(dst, i + 16)
+        let v2 = std.simd.u8x16.load_slice(dst, i + 32)
+        let v3 = std.simd.u8x16.load_slice(dst, i + 48)
+        std.simd.u8x16.store_slice(v0 + v0, mut dst, i)
+        std.simd.u8x16.store_slice(v1 + v1, mut dst, i + 16)
+        std.simd.u8x16.store_slice(v2 + v2, mut dst, i + 32)
+        std.simd.u8x16.store_slice(v3 + v3, mut dst, i + 48)
+        i += 64
+    }
+    while i + 16 <= n {
+        let v = std.simd.u8x16.load_slice(dst, i)
+        std.simd.u8x16.store_slice(v + v, mut dst, i)
+        i += 16
+    }
+    while i < n {
+        dst[i] = dst[i] + dst[i]
+        i += 1
+    }
+}
+
+@overflow(wrap)
+priv fn fill_bytes_simd(mut dst: [u8], val: u8) {
+    let n = dst.len
+    let i: u64 = 0
+    if n >= 16 {
+        let vv = std.simd.u8x16.splat(val)
+        while i + 64 <= n {
+            std.simd.u8x16.store_slice(vv, mut dst, i)
+            std.simd.u8x16.store_slice(vv, mut dst, i + 16)
+            std.simd.u8x16.store_slice(vv, mut dst, i + 32)
+            std.simd.u8x16.store_slice(vv, mut dst, i + 48)
+            i += 64
+        }
+        while i + 16 <= n {
+            std.simd.u8x16.store_slice(vv, mut dst, i)
+            i += 16
+        }
+    }
+    while i < n {
+        dst[i] = val
+        i += 1
+    }
+}
+
+priv fn initial_run_cap(total_bytes: u64) -> u64 {
+    let est = total_bytes / INIT_RUN_CAP_DIV
+    if est > INIT_RUN_CAP_MIN { est } else { INIT_RUN_CAP_MIN }
+}
+
+@inline
+@overflow(wrap)
+priv fn label_plane_batch(
+    data: [u8],
+    z_start: u64,
+    batch_z: u64,
+    y_dim: u64,
+    x_dim: u64,
+    plane_size: u64,
+    mut row_base: u64,
+    mut prev_plane_begin: [u64],
+    mut prev_plane_end: [u64],
+    mut run_span: Vec<u64>,
+    mut parent: Vec<u32>,
+) fails { KernelError } {
+    let x_u32 = x_dim.to_u32()
+    let plane_u32 = plane_size.to_u32()
+    let local_off: u64 = 0
+    for bz in 0..batch_z {
+        let cur_z = z_start + bz
+        let prev_row_begin: u64 = 0
+        let prev_row_end: u64 = 0
+        for y in 0..y_dim {
+            let cur_begin = parent.len()
+            let cur_base_u32 = row_base.to_u32()
+            let row_end = local_off + x_dim
+            scan_row_simd_packed(
+                data[local_off..row_end],
+                cur_base_u32,
+                mut run_span,
+                mut parent,
+            )?
+            let cur_end = parent.len()
+
+            if cur_begin < cur_end {
+                let spans_v = run_span.view_of()
+                let p_mut = parent.items.slice_mut(0, cur_end)
+                if y > 0 && prev_row_begin < prev_row_end {
+                    union_row_overlaps_packed(
+                        spans_v,
+                        mut p_mut,
+                        cur_begin,
+                        cur_end,
+                        cur_base_u32,
+                        prev_row_begin,
+                        prev_row_end,
+                        cur_base_u32 - x_u32,
+                    )
+                }
+                if cur_z > 0 {
+                    let pz_begin = prev_plane_begin[y]
+                    let pz_end = prev_plane_end[y]
+                    if pz_begin < pz_end {
+                        union_row_overlaps_packed(
+                            spans_v,
+                            mut p_mut,
+                            cur_begin,
+                            cur_end,
+                            cur_base_u32,
+                            pz_begin,
+                            pz_end,
+                            cur_base_u32 - plane_u32,
+                        )
+                    }
+                }
+            }
+
+            prev_row_begin = cur_begin
+            prev_row_end = cur_end
+            prev_plane_begin[y] = cur_begin
+            prev_plane_end[y] = cur_end
+            local_off = row_end
+            row_base += x_dim
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn flatten_components(mut parent: Vec<u32>) -> u32 {
+    let num_runs = parent.len()
+    let next_label: u32 = 0
+    if num_runs > 0 {
+        let p_mut = parent.items.slice_mut(0, num_runs)
+        for i in 0..num_runs {
+            let p = p_mut[i]
+            if p.to_u64() == i {
+                next_label += 1
+                p_mut[i] = next_label
+            } else {
+                p_mut[i] = p_mut[p.to_u64()]
+            }
+        }
+    }
+    next_label
+}
+
+@overflow(wrap)
+pub fn label_slab(data: [u8], x_dim: u64, y_dim: u64) -> LabelResult fails { KernelError } {
+    if x_dim == 0 || y_dim == 0 || x_dim > MAX_SLAB_BYTES / y_dim {
+        fail .BadArgs
+    }
+    let total_bytes = data.len()
+    let plane_size = x_dim * y_dim
+    if total_bytes == 0 || total_bytes > MAX_SLAB_BYTES || total_bytes % plane_size != 0 {
+        fail .BadInputSize
+    }
+    let z_dim = total_bytes / plane_size
+
+    let init_cap = initial_run_cap(total_bytes)
+    let run_span = Vec.with_capacity<u64>(init_cap)
+    let parent = Vec.with_capacity<u32>(init_cap)
+    let prev_plane_begin = Vec.filled<u64>(y_dim, 0)
+    let prev_plane_end = Vec.filled<u64>(y_dim, 0)
+    let ppb_mut = prev_plane_begin.items.slice_mut(0, y_dim)
+    let ppe_mut = prev_plane_end.items.slice_mut(0, y_dim)
+
+    let row_base: u64 = 0
+    label_plane_batch(
+        data,
+        0,
+        z_dim,
+        y_dim,
+        x_dim,
+        plane_size,
+        mut row_base,
+        mut ppb_mut,
+        mut ppe_mut,
+        mut run_span,
+        mut parent,
+    )?
+
+    let num_components = flatten_components(mut parent)
+    let num_runs = run_span.len()
+    let run_flat_start = Vec.with_capacity<u32>(num_runs)
+    let run_len = Vec.with_capacity<u32>(num_runs)
+    let spans_v = run_span.view_of()
+    for i in 0..num_runs {
+        let sp = spans_v[i]
+        run_flat_start.push(sp.to_u32())
+        run_len.push((sp >> 32).to_u32())
+    }
+
+    LabelResult {
+        num_components: num_components
+        run_flat_start: move run_flat_start
+        run_len: move run_len
+        run_comp: move parent
+    }
+}
+
+priv fn read_exact_bytes(exact_bytes: u64) -> std.bytes.Bytes needs { std.sys.Stdio } fails { KernelError } {
+    let buf = std.bytes.Bytes.with_capacity(exact_bytes)
+    while buf.len() < exact_bytes {
+        let want = exact_bytes - buf.len()
+        let n = std.sys.Stdio.read_in_max(mut buf, want) catch {
+            std.sys.IoError { .. } => fail .IoFailure
+        }
+        if n == 0 {
+            fail .BadInputSize
+        }
+    }
+    buf
+}
+
+priv fn pread_exact(raw_fd: i32, mut dst: std.bytes.Bytes, file_offset: u64, want: u64) needs { std.sys.Fs } fails { KernelError } {
+    dst.clear()
+    let fd = std.os.from_raw(raw_fd)
+    defer {
+        let _ = std.os.into_raw(move fd)
+    }
+    while dst.len() < want {
+        let rem = want - dst.len()
+        let n = std.sys.Fs.read_at(fd, file_offset + dst.len(), rem, mut dst) catch {
+            std.sys.IoError { .. } => fail .IoFailure
+        }
+        if n == 0 {
+            fail .BadInputSize
+        }
+    }
+}
+
+priv fn pwrite_all(raw_fd: i32, src: [u8], file_offset: u64) needs { std.sys.Fs } fails { KernelError } {
+    let fd = std.os.from_raw(raw_fd)
+    defer {
+        let _ = std.os.into_raw(move fd)
+    }
+    let _ = std.sys.write_at_non_append_fd(fd, file_offset, src) catch {
+        std.sys.IoError { .. } => fail .IoFailure
+    }
+}
+
+@overflow(wrap)
+priv fn label_slab_stream(
+    raw_fd: i32,
+    slab_start: u64,
+    z_dim: u64,
+    y_dim: u64,
+    x_dim: u64,
+) -> StreamLabelResult needs { std.sys.Fs } fails { KernelError } {
+    let plane_size = x_dim * y_dim
+    let total_bytes = z_dim * plane_size
+    let init_cap = initial_run_cap(total_bytes)
+    let run_span = Vec.with_capacity<u64>(init_cap)
+    let parent = Vec.with_capacity<u32>(init_cap)
+
+    let prev_plane_begin = Vec.filled<u64>(y_dim, 0)
+    let prev_plane_end = Vec.filled<u64>(y_dim, 0)
+    let ppb_mut = prev_plane_begin.items.slice_mut(0, y_dim)
+    let ppe_mut = prev_plane_end.items.slice_mut(0, y_dim)
+
+    let chunk_planes_raw = STREAM_CHUNK_TARGET / plane_size
+    let chunk_planes = if chunk_planes_raw == 0 {
+        1
+    } else if chunk_planes_raw > z_dim {
+        z_dim
+    } else {
+        chunk_planes_raw
+    }
+    let io_buf = std.bytes.Bytes.with_capacity(chunk_planes * plane_size)
+
+    let row_base: u64 = 0
+    let z: u64 = 0
+    while z < z_dim {
+        let z_rem = z_dim - z
+        let batch_z = if z_rem < chunk_planes { z_rem } else { chunk_planes }
+        let batch_bytes = batch_z * plane_size
+        let batch_off = slab_start + z * plane_size
+        pread_exact(raw_fd, mut io_buf, batch_off, batch_bytes)?
+        label_plane_batch(
+            io_buf.view_of(),
+            z,
+            batch_z,
+            y_dim,
+            x_dim,
+            plane_size,
+            mut row_base,
+            mut ppb_mut,
+            mut ppe_mut,
+            mut run_span,
+            mut parent,
+        )?
+        z += batch_z
+    }
+
+    let num_components = flatten_components(mut parent)
+
+    StreamLabelResult {
+        num_components: num_components
+        run_span: move run_span
+        run_comp: move parent
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn push_varint(mut out: Vec<u8>, value: u32) {
+    let v = value
+    while v >= VARINT_CONT_BIT {
+        out.push(((v & VARINT_PAYLOAD_MASK) | VARINT_CONT_BIT).to_u8())
+        v = v >> 7
+    }
+    out.push(v.to_u8())
+}
+
+@inline
+@overflow(wrap)
+priv fn decode_varint(buf: [u8], at: u64) -> (u32, u64) {
+    let b0 = buf[at]
+    if b0 < VARINT_CONT_BYTE {
+        return (b0.to_u32(), at + 1)
+    }
+    let val: u32 = (b0 & VARINT_PAYLOAD_BYTE).to_u32()
+    let shift: u32 = 7
+    let pos = at + 1
+    while true {
+        let b = buf[pos]
+        pos += 1
+        val = val | ((b & VARINT_PAYLOAD_BYTE).to_u32() << shift)
+        if b < VARINT_CONT_BYTE {
+            return (val, pos)
+        }
+        shift += 7
+    }
+    (val, pos)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn decode_next_varint_run(
+    packed: [u8],
+    mut pcur: u64,
+    mut prev_start: u32,
+) -> Option<DecodedRun> {
+    if pcur >= packed.len {
+        return .None
+    }
+    let (d, p1) = decode_varint(packed, pcur)
+    let (lm1, p2) = decode_varint(packed, p1)
+    let (cm1, p3) = decode_varint(packed, p2)
+    pcur = p3
+    prev_start = prev_start + d
+    .Some(DecodedRun {
+        start: prev_start.to_u64()
+        len: lm1.to_u64() + 1
+        comp: cm1.to_u64() + 1
+    })
+}
+
+@overflow(wrap)
+priv fn encode_exception_runs_packed(
+    run_span: [u64],
+    run_comp: [u32],
+    dominant: u32,
+    exc_count: u64,
+) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(exc_count * 4)
+    let prev_start: u32 = 0
+    let n = run_span.len
+    for i in 0..n {
+        let c = run_comp[i]
+        if c != dominant {
+            let sp = run_span[i]
+            let st = sp.to_u32()
+            let ln = (sp >> 32).to_u32()
+            let delta = st - prev_start
+            prev_start = st
+            push_varint(mut out, delta)
+            push_varint(mut out, ln - 1)
+            push_varint(mut out, c - 1)
+        }
+    }
+    out
+}

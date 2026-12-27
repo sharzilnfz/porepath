@@ -1,0 +1,825 @@
+namespace kernel
+
+const BIT_INIT_RUN_CAP_DIV: u64 = 38
+const BIT_COMPACT_MAX_X: u64 = 65535
+
+pub struct BitSlabScratch {
+    pub run_xlen: Vec<u32>
+    pub parent: Vec<u32>
+    pub row_off: Vec<u32>
+    pub comp_counts: Vec<u32>
+    pub io_buf: std.bytes.Bytes
+}
+
+priv fn make_bit_slab_scratch(max_z: u64, y_dim: u64, x_dim: u64) -> BitSlabScratch {
+    let w_words = (x_dim + 63) / BITS_PER_WORD
+    let row_bytes = w_words * BYTES_PER_WORD
+    let plane_bytes = y_dim * row_bytes
+    let total_voxels = max_z * y_dim * x_dim
+    let init_cap = bit_initial_run_cap(total_voxels)
+    let chunk_planes_raw = STREAM_CHUNK_TARGET / plane_bytes
+    let chunk_planes = if chunk_planes_raw == 0 {
+        1
+    } else if chunk_planes_raw > max_z {
+        max_z
+    } else {
+        chunk_planes_raw
+    }
+    BitSlabScratch {
+        run_xlen: Vec.with_capacity<u32>(init_cap)
+        parent: Vec.with_capacity<u32>(init_cap)
+        row_off: Vec.filled<u32>(max_z * y_dim + 1, 0)
+        comp_counts: Vec.with_capacity<u32>(2048)
+        io_buf: std.bytes.Bytes.with_capacity(chunk_planes * plane_bytes)
+    }
+}
+
+pub struct BitLabelResult {
+    pub num_components: u32
+    pub foreground: u64
+    pub run_span: Vec<u64>
+    pub run_comp: Vec<u32>
+    pub comp_counts: Vec<u32>
+}
+
+pub struct BitCompactResult {
+    pub num_components: u32
+    pub foreground: u64
+    pub run_xlen: Vec<u32>
+    pub run_comp: Vec<u32>
+    pub row_off: Vec<u32>
+    pub comp_counts: Vec<u32>
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn compute_tail_mask(x_dim: u64) -> u64 {
+    let rem = x_dim & 63
+    if rem == 0 {
+        U64_ALL_ONES
+    } else {
+        (1u64 << rem) - 1
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn popcount_bytes_simd(data: [u8]) -> u64 {
+    let n = data.len
+    let ones = std.simd.u8x16.splat(1)
+    let a0 = std.simd.u32x4.splat(0)
+    let a1 = std.simd.u32x4.splat(0)
+    let a2 = std.simd.u32x4.splat(0)
+    let a3 = std.simd.u32x4.splat(0)
+    let i: u64 = 0
+    while i + 64 <= n {
+        let c0 = std.simd.u8x16.popcount(std.simd.u8x16.load_slice(data, i))
+        let c1 = std.simd.u8x16.popcount(std.simd.u8x16.load_slice(data, i + 16))
+        let c2 = std.simd.u8x16.popcount(std.simd.u8x16.load_slice(data, i + 32))
+        let c3 = std.simd.u8x16.popcount(std.simd.u8x16.load_slice(data, i + 48))
+        a0 = std.simd.u8x16.udot(a0, c0, ones)
+        a1 = std.simd.u8x16.udot(a1, c1, ones)
+        a2 = std.simd.u8x16.udot(a2, c2, ones)
+        a3 = std.simd.u8x16.udot(a3, c3, ones)
+        i += 64
+    }
+    while i + 16 <= n {
+        let c = std.simd.u8x16.popcount(std.simd.u8x16.load_slice(data, i))
+        a0 = std.simd.u8x16.udot(a0, c, ones)
+        i += 16
+    }
+    let total = std.simd.u32x4.reduce_add((a0 + a1) + (a2 + a3)).to_u64()
+    while i + 8 <= n {
+        total += std.u64.popcount(std.bytes.load_u64_le(data, i))
+        i += 8
+    }
+    while i < n {
+        total += std.u8.popcount(data[i]).to_u64()
+        i += 1
+    }
+    total
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn emit_word_compact(
+    m: u64,
+    word_bit_base: u64,
+    mut prev_bit: u64,
+    mut run_start: u64,
+    mut run_xlen: Vec<u32>,
+) {
+    if m == 0 {
+        if prev_bit != 0 {
+            run_xlen.push(run_start.to_u32() | (word_bit_base.to_u32() << 16))
+            prev_bit = 0
+        }
+        return
+    }
+    if m == U64_ALL_ONES {
+        if prev_bit == 0 {
+            run_start = word_bit_base
+            prev_bit = 1
+        }
+        return
+    }
+    let shifted_prev = (m << 1) | prev_bit
+    let starts = m & (shifted_prev ^ U64_ALL_ONES)
+    let ends = (m ^ U64_ALL_ONES) & shifted_prev
+    if prev_bit != 0 {
+        let e = std.u64.trailing_zeros(ends)
+        ends = ends & (ends - 1)
+        run_xlen.push(run_start.to_u32() | ((word_bit_base + e).to_u32() << 16))
+    }
+    while ends != 0 {
+        let s = std.u64.trailing_zeros(starts)
+        starts = starts & (starts - 1)
+        let e = std.u64.trailing_zeros(ends)
+        ends = ends & (ends - 1)
+        run_xlen.push((word_bit_base + s).to_u32() | ((word_bit_base + e).to_u32() << 16))
+    }
+    if starts != 0 {
+        run_start = word_bit_base + std.u64.trailing_zeros(starts)
+        prev_bit = 1
+    } else {
+        prev_bit = 0
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn scan_row_u64_compact(
+    row_data: [u8],
+    w_words: u64,
+    tail_mask: u64,
+    pad_mask: u64,
+    mut pad_ones: u64,
+    mut run_xlen: Vec<u32>,
+) {
+    let prev_bit: u64 = 0
+    let run_start: u64 = 0
+    let last_w = w_words - 1
+    for w in 0..last_w {
+        let m = std.bytes.load_u64_le(row_data, w << 3)
+        emit_word_compact(m, w << 6, mut prev_bit, mut run_start, mut run_xlen)
+    }
+    let raw_last = std.bytes.load_u64_le(row_data, last_w << 3)
+    let pad = raw_last & pad_mask
+    if pad != 0 {
+        pad_ones += std.u64.popcount(pad)
+    }
+    let last_m = raw_last & tail_mask
+    emit_word_compact(last_m, last_w << 6, mut prev_bit, mut run_start, mut run_xlen)
+    if prev_bit != 0 {
+        run_xlen.push(run_start.to_u32() | ((w_words << 6).to_u32() << 16))
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn union_row_overlaps_compact_first(
+    run_xlen: [u32],
+    mut parent: [u32],
+    cur_begin: u64,
+    cur_end: u64,
+    nbr_begin: u64,
+    nbr_end: u64,
+) {
+    let c_xl = run_xlen[cur_begin..cur_end]
+    let n_xl = run_xlen[nbr_begin..nbr_end]
+    let cn = c_xl.len
+    let nn = n_xl.len
+    if cn == 0 || nn == 0 {
+        return
+    }
+    let i: u64 = 0
+    let j: u64 = 0
+    let cp = c_xl[0]
+    let cur_x0 = cp & MASK16_ALL_ONES
+    let cur_x1 = cp >> 16
+    let cur_root = cur_begin.to_u32()
+    let cur_linked = false
+
+    let np = n_xl[0]
+    let nbr_x0 = np & MASK16_ALL_ONES
+    let nbr_x1 = np >> 16
+
+    while true {
+        if cur_x1 <= nbr_x0 {
+            i += 1
+            if i >= cn {
+                break
+            }
+            let p = c_xl[i]
+            cur_x0 = p & MASK16_ALL_ONES
+            cur_x1 = p >> 16
+            cur_root = (cur_begin + i).to_u32()
+            cur_linked = false
+        } else if nbr_x1 <= cur_x0 {
+            j += 1
+            if j >= nn {
+                break
+            }
+            let p = n_xl[j]
+            nbr_x0 = p & MASK16_ALL_ONES
+            nbr_x1 = p >> 16
+        } else {
+            let nbr_idx = (nbr_begin + j).to_u32()
+            let pb = parent[nbr_idx.to_u64()]
+            if !cur_linked {
+                let rb = if pb == nbr_idx { pb } else { uf_find(mut parent, pb) }
+                parent[cur_root.to_u64()] = rb
+                cur_root = rb
+                cur_linked = true
+            } else if pb != cur_root {
+                let rb = if pb == nbr_idx { pb } else { uf_find(mut parent, pb) }
+                if cur_root != rb {
+                    let ra = uf_find(mut parent, cur_root)
+                    if ra < rb {
+                        parent[rb.to_u64()] = ra
+                        cur_root = ra
+                    } else if rb < ra {
+                        parent[ra.to_u64()] = rb
+                        cur_root = rb
+                    } else {
+                        cur_root = ra
+                    }
+                }
+            }
+            if cur_x1 < nbr_x1 {
+                i += 1
+                if i >= cn {
+                    break
+                }
+                let p = c_xl[i]
+                cur_x0 = p & MASK16_ALL_ONES
+                cur_x1 = p >> 16
+                cur_root = (cur_begin + i).to_u32()
+                cur_linked = false
+            } else if nbr_x1 < cur_x1 {
+                j += 1
+                if j >= nn {
+                    break
+                }
+                let p = n_xl[j]
+                nbr_x0 = p & MASK16_ALL_ONES
+                nbr_x1 = p >> 16
+            } else {
+                i += 1
+                j += 1
+                if i >= cn || j >= nn {
+                    break
+                }
+                let pc = c_xl[i]
+                cur_x0 = pc & MASK16_ALL_ONES
+                cur_x1 = pc >> 16
+                cur_root = (cur_begin + i).to_u32()
+                cur_linked = false
+                let pn = n_xl[j]
+                nbr_x0 = pn & MASK16_ALL_ONES
+                nbr_x1 = pn >> 16
+            }
+        }
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn union_row_overlaps_compact_next(
+    run_xlen: [u32],
+    mut parent: [u32],
+    cur_begin: u64,
+    cur_end: u64,
+    nbr_begin: u64,
+    nbr_end: u64,
+) {
+    let c_xl = run_xlen[cur_begin..cur_end]
+    let n_xl = run_xlen[nbr_begin..nbr_end]
+    let cn = c_xl.len
+    let nn = n_xl.len
+    if cn == 0 || nn == 0 {
+        return
+    }
+    let i: u64 = 0
+    let j: u64 = 0
+    let cp = c_xl[0]
+    let cur_x0 = cp & MASK16_ALL_ONES
+    let cur_x1 = cp >> 16
+
+    let np = n_xl[0]
+    let nbr_x0 = np & MASK16_ALL_ONES
+    let nbr_x1 = np >> 16
+
+    while true {
+        if cur_x1 <= nbr_x0 {
+            i += 1
+            if i >= cn {
+                break
+            }
+            let p = c_xl[i]
+            cur_x0 = p & MASK16_ALL_ONES
+            cur_x1 = p >> 16
+        } else if nbr_x1 <= cur_x0 {
+            j += 1
+            if j >= nn {
+                break
+            }
+            let p = n_xl[j]
+            nbr_x0 = p & MASK16_ALL_ONES
+            nbr_x1 = p >> 16
+        } else {
+            let a = (cur_begin + i).to_u32()
+            let b = (nbr_begin + j).to_u32()
+            let pa = parent[a.to_u64()]
+            let pb = parent[b.to_u64()]
+            if pa != pb {
+                let ra = uf_find(mut parent, pa)
+                let rb = uf_find(mut parent, pb)
+                if ra < rb {
+                    parent[rb.to_u64()] = ra
+                    parent[a.to_u64()] = ra
+                } else if rb < ra {
+                    parent[ra.to_u64()] = rb
+                    parent[a.to_u64()] = rb
+                } else {
+                    parent[a.to_u64()] = ra
+                }
+            }
+            if cur_x1 < nbr_x1 {
+                i += 1
+                if i >= cn {
+                    break
+                }
+                let p = c_xl[i]
+                cur_x0 = p & MASK16_ALL_ONES
+                cur_x1 = p >> 16
+            } else if nbr_x1 < cur_x1 {
+                j += 1
+                if j >= nn {
+                    break
+                }
+                let p = n_xl[j]
+                nbr_x0 = p & MASK16_ALL_ONES
+                nbr_x1 = p >> 16
+            } else {
+                i += 1
+                j += 1
+                if i >= cn || j >= nn {
+                    break
+                }
+                let pc = c_xl[i]
+                cur_x0 = pc & MASK16_ALL_ONES
+                cur_x1 = pc >> 16
+                let pn = n_xl[j]
+                nbr_x0 = pn & MASK16_ALL_ONES
+                nbr_x1 = pn >> 16
+            }
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn flatten_and_count_components_into(
+    mut parent: Vec<u32>,
+    mut counts: Vec<u32>,
+    need_counts: bool,
+) -> u32 {
+    let num_runs = parent.len()
+    let next_label: u32 = 0
+    if !need_counts {
+        return flatten_components(mut parent)
+    }
+    counts.clear()
+    counts.push(0)
+    if num_runs > 0 {
+        let p_mut = parent.items.slice_mut(0, num_runs)
+        for i in 0..num_runs {
+            let p = p_mut[i]
+            if p.to_u64() == i {
+                next_label += 1
+                p_mut[i] = next_label
+                counts.push(1)
+            } else {
+                let lbl = p_mut[p.to_u64()]
+                p_mut[i] = lbl
+                let lu = lbl.to_u64()
+                counts[lu] = counts[lu] + 1
+            }
+        }
+    }
+    next_label
+}
+
+@inline
+@overflow(wrap)
+priv fn flatten_and_count_components(mut parent: Vec<u32>, need_counts: bool) -> (u32, Vec<u32>) {
+    let counts = if need_counts { Vec.with_capacity<u32>(2048) } else { Vec.new<u32>() }
+    let nc = flatten_and_count_components_into(mut parent, mut counts, need_counts)
+    (nc, move counts)
+}
+
+priv fn bit_initial_run_cap(total_voxels: u64) -> u64 {
+    let est = total_voxels / BIT_INIT_RUN_CAP_DIV
+    if est > INIT_RUN_CAP_MIN { est } else { INIT_RUN_CAP_MIN }
+}
+
+@overflow(wrap)
+priv fn label_slab_bit_compact_into(
+    raw_fd: i32,
+    slab_byte_start: u64,
+    z_dim: u64,
+    y_dim: u64,
+    x_dim: u64,
+    need_counts: bool,
+    move scratch: BitSlabScratch,
+) -> (u32, u64, BitSlabScratch) needs { std.sys.Fs } fails { KernelError } {
+    let w_words = (x_dim + 63) / BITS_PER_WORD
+    let tail_mask = compute_tail_mask(x_dim)
+    let pad_mask = tail_mask ^ U64_ALL_ONES
+    let row_bytes = w_words * BYTES_PER_WORD
+    let plane_bytes = y_dim * row_bytes
+
+    let run_xlen = move scratch.run_xlen
+    let parent = move scratch.parent
+    let row_off = move scratch.row_off
+    let comp_counts = move scratch.comp_counts
+    let io_buf = move scratch.io_buf
+    run_xlen.clear()
+    parent.clear()
+    let total_rows = z_dim * y_dim
+    let roff_mut = row_off.items.slice_mut(0, total_rows + 1)
+    roff_mut[0] = 0
+
+    let chunk_planes_raw = STREAM_CHUNK_TARGET / plane_bytes
+    let chunk_planes = if chunk_planes_raw == 0 {
+        1
+    } else if chunk_planes_raw > z_dim {
+        z_dim
+    } else {
+        chunk_planes_raw
+    }
+
+    let fg: u64 = 0
+    let pad_ones: u64 = 0
+    let row_idx: u64 = 0
+    let z: u64 = 0
+    while z < z_dim {
+        let z_rem = z_dim - z
+        let batch_z = if z_rem < chunk_planes { z_rem } else { chunk_planes }
+        let batch_bytes = batch_z * plane_bytes
+        let batch_off = slab_byte_start + z * plane_bytes
+        pread_exact(raw_fd, mut io_buf, batch_off, batch_bytes)?
+        let data = io_buf.view_of()
+        fg += popcount_bytes_simd(data)
+        let local_byte_off: u64 = 0
+        for bz in 0..batch_z {
+            let cur_z = z + bz
+            let prev_row_begin: u64 = 0
+            let prev_row_end: u64 = 0
+            for y in 0..y_dim {
+                let cur_begin = run_xlen.len()
+                let row_end_off = local_byte_off + row_bytes
+                scan_row_u64_compact(
+                    data[local_byte_off..row_end_off],
+                    w_words,
+                    tail_mask,
+                    pad_mask,
+                    mut pad_ones,
+                    mut run_xlen,
+                )
+                let cur_end = run_xlen.len()
+                roff_mut[row_idx + 1] = cur_end.to_u32()
+
+                if cur_begin < cur_end {
+                    parent.reserve(cur_end - cur_begin)
+                    for r_i in cur_begin..cur_end {
+                        parent.push(r_i.to_u32())
+                    }
+                    let xl_v = run_xlen.view_of()
+                    let p_mut = parent.items.slice_mut(0, cur_end)
+                    let did_first = false
+                    if y > 0 && prev_row_begin < prev_row_end {
+                        union_row_overlaps_compact_first(
+                            xl_v,
+                            mut p_mut,
+                            cur_begin,
+                            cur_end,
+                            prev_row_begin,
+                            prev_row_end,
+                        )
+                        did_first = true
+                    }
+                    if cur_z > 0 {
+                        let pz_row = row_idx - y_dim
+                        let pz_begin = roff_mut[pz_row].to_u64()
+                        let pz_end = roff_mut[pz_row + 1].to_u64()
+                        if pz_begin < pz_end {
+                            if did_first {
+                                union_row_overlaps_compact_next(
+                                    xl_v,
+                                    mut p_mut,
+                                    cur_begin,
+                                    cur_end,
+                                    pz_begin,
+                                    pz_end,
+                                )
+                            } else {
+                                union_row_overlaps_compact_first(
+                                    xl_v,
+                                    mut p_mut,
+                                    cur_begin,
+                                    cur_end,
+                                    pz_begin,
+                                    pz_end,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                prev_row_begin = cur_begin
+                prev_row_end = cur_end
+                local_byte_off += row_bytes
+                row_idx += 1
+            }
+        }
+        z += batch_z
+    }
+
+    let num_components = flatten_and_count_components_into(mut parent, mut comp_counts, need_counts)
+    (
+        num_components,
+        fg - pad_ones,
+        BitSlabScratch {
+            run_xlen: move run_xlen
+            parent: move parent
+            row_off: move row_off
+            comp_counts: move comp_counts
+            io_buf: move io_buf
+        },
+    )
+}
+
+priv fn label_slab_bit_compact_stream(
+    raw_fd: i32,
+    slab_byte_start: u64,
+    z_dim: u64,
+    y_dim: u64,
+    x_dim: u64,
+    need_counts: bool,
+) -> BitCompactResult needs { std.sys.Fs } fails { KernelError } {
+    let init_scratch = make_bit_slab_scratch(z_dim, y_dim, x_dim)
+    let (num_components, fg, scratch) = label_slab_bit_compact_into(
+        raw_fd, slab_byte_start, z_dim, y_dim, x_dim, need_counts, move init_scratch,
+    )?
+    BitCompactResult {
+        num_components: num_components
+        foreground: fg
+        run_xlen: move scratch.run_xlen
+        run_comp: move scratch.parent
+        row_off: move scratch.row_off
+        comp_counts: move scratch.comp_counts
+    }
+}
+
+@overflow(wrap)
+priv fn encode_exception_runs_compact(
+    run_xlen: [u32],
+    run_comp: [u32],
+    row_off: [u32],
+    row_bits: u32,
+    dominant: u32,
+    exc_count: u64,
+) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(exc_count * 4)
+    let prev_start: u32 = 0
+    let total_rows = row_off.len - 1
+    let row_base: u32 = 0
+    let rb = row_off[0].to_u64()
+    for r in 0..total_rows {
+        let re = row_off[r + 1].to_u64()
+        if rb < re {
+            let rc = run_comp[rb..re]
+            let rx = run_xlen[rb..re]
+            for i in 0..rc.len {
+                let c = rc[i]
+                if c != dominant {
+                    let xl = rx[i]
+                    let x0 = xl & MASK16_ALL_ONES
+                    let st = row_base + x0
+                    let ln = (xl >> 16) - x0
+                    let delta = st - prev_start
+                    prev_start = st
+                    push_varint(mut out, delta)
+                    push_varint(mut out, ln - 1)
+                    push_varint(mut out, c - 1)
+                }
+            }
+        }
+        rb = re
+        row_base = row_base + row_bits
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn expand_compact_to_raw_span(
+    run_xlen: [u32],
+    row_off: [u32],
+    row_bits: u32,
+) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(run_xlen.len)
+    let total_rows = row_off.len - 1
+    let row_base: u32 = 0
+    for r in 0..total_rows {
+        let rb = row_off[r].to_u64()
+        let re = row_off[r + 1].to_u64()
+        for i in rb..re {
+            let xl = run_xlen[i]
+            let x0 = xl & MASK16_ALL_ONES
+            let st = row_base + x0
+            let ln = (xl >> 16) - x0
+            out.push(st.to_u64() | (ln.to_u64() << 32))
+        }
+        row_base = row_base + row_bits
+    }
+    out
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn emit_word_u64(
+    m: u64,
+    word_bit_base: u64,
+    row_base_u32: u32,
+    mut in_run: bool,
+    mut run_start: u64,
+    mut fg: u64,
+    mut run_span: Vec<u64>,
+    mut parent: Vec<u32>,
+) {
+    if m == 0 {
+        if in_run {
+            push_run(row_base_u32, run_start, (word_bit_base - run_start).to_u32(), mut run_span, mut parent)
+            in_run = false
+        }
+        return
+    }
+    if m == U64_ALL_ONES {
+        fg += BITS_PER_WORD
+        if !in_run {
+            run_start = word_bit_base
+            in_run = true
+        }
+        return
+    }
+    fg += std.u64.popcount(m)
+    let bit: u64 = 0
+    if in_run {
+        let ones = std.u64.trailing_zeros(m ^ U64_ALL_ONES)
+        let end_pos = word_bit_base + ones
+        push_run(row_base_u32, run_start, (end_pos - run_start).to_u32(), mut run_span, mut parent)
+        in_run = false
+        bit = ones
+    }
+    let rem = m >> bit
+    while rem != 0 {
+        let zeros = std.u64.trailing_zeros(rem)
+        bit += zeros
+        let shifted = rem >> zeros
+        let ones = std.u64.trailing_zeros(shifted ^ U64_ALL_ONES)
+        run_start = word_bit_base + bit
+        if bit + ones >= BITS_PER_WORD {
+            in_run = true
+            break
+        }
+        push_run(row_base_u32, run_start, ones.to_u32(), mut run_span, mut parent)
+        bit += ones
+        rem = shifted >> ones
+    }
+}
+
+@overflow(wrap)
+priv fn label_slab_bit_wide_stream(
+    raw_fd: i32,
+    slab_byte_start: u64,
+    z_dim: u64,
+    y_dim: u64,
+    x_dim: u64,
+    need_counts: bool,
+) -> BitLabelResult needs { std.sys.Fs } fails { KernelError } {
+    let w_words = (x_dim + 63) / BITS_PER_WORD
+    let tail_mask = compute_tail_mask(x_dim)
+    let row_bytes = w_words * BYTES_PER_WORD
+    let plane_bytes = y_dim * row_bytes
+    let row_bits = w_words * BITS_PER_WORD
+    let plane_bits = y_dim * row_bits
+    let row_bits_u32 = row_bits.to_u32()
+    let plane_bits_u32 = plane_bits.to_u32()
+    let total_voxels = z_dim * y_dim * x_dim
+    let init_cap = bit_initial_run_cap(total_voxels)
+    let run_span = Vec.with_capacity<u64>(init_cap)
+    let parent = Vec.with_capacity<u32>(init_cap)
+
+    let prev_plane_begin = Vec.filled<u64>(y_dim, 0)
+    let prev_plane_end = Vec.filled<u64>(y_dim, 0)
+    let ppb_mut = prev_plane_begin.items.slice_mut(0, y_dim)
+    let ppe_mut = prev_plane_end.items.slice_mut(0, y_dim)
+
+    let chunk_planes_raw = STREAM_CHUNK_TARGET / plane_bytes
+    let chunk_planes = if chunk_planes_raw == 0 {
+        1
+    } else if chunk_planes_raw > z_dim {
+        z_dim
+    } else {
+        chunk_planes_raw
+    }
+    let io_buf = std.bytes.Bytes.with_capacity(chunk_planes * plane_bytes)
+
+    let row_base_bits: u64 = 0
+    let fg: u64 = 0
+    let z: u64 = 0
+    while z < z_dim {
+        let z_rem = z_dim - z
+        let batch_z = if z_rem < chunk_planes { z_rem } else { chunk_planes }
+        let batch_bytes = batch_z * plane_bytes
+        let batch_off = slab_byte_start + z * plane_bytes
+        pread_exact(raw_fd, mut io_buf, batch_off, batch_bytes)?
+        let data = io_buf.view_of()
+        let local_byte_off: u64 = 0
+        for bz in 0..batch_z {
+            let cur_z = z + bz
+            let prev_row_begin: u64 = 0
+            let prev_row_end: u64 = 0
+            for y in 0..y_dim {
+                let cur_begin = parent.len()
+                let cur_base_u32 = row_base_bits.to_u32()
+                let in_run = false
+                let run_start: u64 = 0
+                let last_w = w_words - 1
+                let bpos = local_byte_off
+                for w in 0..last_w {
+                    let m = std.bytes.load_u64_le(data, bpos)
+                    bpos += BYTES_PER_WORD
+                    emit_word_u64(m, w << 6, cur_base_u32, mut in_run, mut run_start, mut fg, mut run_span, mut parent)
+                }
+                let last_m = std.bytes.load_u64_le(data, bpos) & tail_mask
+                emit_word_u64(last_m, last_w << 6, cur_base_u32, mut in_run, mut run_start, mut fg, mut run_span, mut parent)
+                if in_run {
+                    push_run(cur_base_u32, run_start, ((w_words << 6) - run_start).to_u32(), mut run_span, mut parent)
+                }
+                let cur_end = parent.len()
+                if cur_begin < cur_end {
+                    let spans_v = run_span.view_of()
+                    let p_mut = parent.items.slice_mut(0, cur_end)
+                    if y > 0 && prev_row_begin < prev_row_end {
+                        union_row_overlaps_packed(
+                            spans_v,
+                            mut p_mut,
+                            cur_begin,
+                            cur_end,
+                            cur_base_u32,
+                            prev_row_begin,
+                            prev_row_end,
+                            cur_base_u32 - row_bits_u32,
+                        )
+                    }
+                    if cur_z > 0 {
+                        let pz_begin = ppb_mut[y]
+                        let pz_end = ppe_mut[y]
+                        if pz_begin < pz_end {
+                            union_row_overlaps_packed(
+                                spans_v,
+                                mut p_mut,
+                                cur_begin,
+                                cur_end,
+                                cur_base_u32,
+                                pz_begin,
+                                pz_end,
+                                cur_base_u32 - plane_bits_u32,
+                            )
+                        }
+                    }
+                }
+                prev_row_begin = cur_begin
+                prev_row_end = cur_end
+                ppb_mut[y] = cur_begin
+                ppe_mut[y] = cur_end
+                local_byte_off += row_bytes
+                row_base_bits += row_bits
+            }
+        }
+        z += batch_z
+    }
+
+    let (num_components, comp_counts) = flatten_and_count_components(mut parent, need_counts)
+
+    BitLabelResult {
+        num_components: num_components
+        foreground: fg
+        run_span: move run_span
+        run_comp: move parent
+        comp_counts: move comp_counts
+    }
+}
