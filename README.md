@@ -2,10 +2,26 @@
 
 **Which connected pores reach both faces of a rock?** Porepath computes an exact binary spanning-pore map on a segmented 3D scan using a native multithreaded SIMD Blood engine (`u8` and 1-bit bit-packed `solve-bit`), a Python/Blood slab pipeline, an **Exact 6-Connected Hybrid `2x2x2` Block Union-Find (`H6-BUF`)** Apple Metal GPU engine (`pore-metal` and `libpore_metal.dylib`), and a cooperative CPU+GPU hybrid scheduler.
 
-Teal marks every pore component touching both Z faces, including branches. Amber marks isolated or dead-end pore space. On an 8 GiB Apple M1:
+![Fontainebleau sandstone in the Porepath viewer, with a 3D pore network and a 2D cross section](docs/images/fontainebleau.png)
+
+In this 96³ Fontainebleau sample, **99.57% of pore voxels** belong to a network that reaches both Z faces. Teal shows those networks, including their branches. Amber shows pores in all other networks.
+
+| Berea sandstone · 96³ | Fragmented control · 96³ |
+| --- | --- |
+| ![Berea cutaway with slab boundaries and a matching cross section](docs/images/berea.png) | ![Synthetic volume with small teal regions among mostly amber pores](docs/images/fragmented.png) |
+| **90.02%** of pore voxels belong to spanning networks. The cutaway shows the boundaries between slabs. | **19.65%** belong to spanning networks, even though this sample has higher porosity than Berea. |
+
+## Performance on an 8 GiB Apple M1
 
 - **1-bit bit-packed mode (exact 6-connectivity):** Blood `solve-bit` solves the full **537-million-voxel Berea scan in 87.5 ms (6.13 Gvox/s)** at **46.3 MiB RSS** (`32.2 MiB` at `w=4`), Fontainebleau in **4.20 ms (5.93 Gvox/s, 8.56 MiB RSS)**, and Berea128 in **11.04 ms (6.08 Gvox/s)**. Apple Metal `H6-BUF` solves all 537M voxels in **ONE whole-volume GPU pass** in **60.7 ms GPU (8.84 Gvox/s)** and **81.2 ms C-ABI wall** (55.9x faster than the original Metal baseline).
 - **`u8` byte-per-voxel mode:** Blood `blood-native`/`adaptive` runs **5.1x to 6.2x faster than whole-volume `cc3d`** through `porepath.py` (6.6x to 6.8x standalone), solving full 537M Berea in **326.6 ms at 37.6 MiB peak RSS** (13.6x smaller than the 512 MiB input). Streamed whole-volume `H6-U8` Metal solves 537M `berea.raw` in **150 ms GPU / 481 ms wall**.
+
+<details>
+<summary>View the benchmark dashboard for 420 verified trials</summary>
+
+![Dashboard comparing retained labels, runtime, scaling and output verification by dataset](docs/images/benchmarks.png)
+
+</details>
 
 ## Try the interactive demo
 
