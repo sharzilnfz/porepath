@@ -182,12 +182,16 @@ export class PoreRenderer3D {
 
     // Telemetry
     this._frames = 0;
-    this._lastFpsTime = performance.now();
+    this._lastFpsTime = 0;
+    this._previousFrame = -Infinity;
     this._fps = 0;
-    this._needsRender = true;
-
+    this._frame = null;
+    this._reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
     this._initPointerControls();
-    this._startLoop();
+    this._observer = new ResizeObserver(() => this.requestRender());
+    this._observer.observe(canvas);
+    window.addEventListener('resize', () => this.requestRender());
+    this.requestRender();
   }
 
   /**
@@ -404,11 +408,34 @@ export class PoreRenderer3D {
   }
 
   requestRender() {
-    this._needsRender = true;
+    if (this._frame !== null) return;
+    this._frame = requestAnimationFrame((now) => {
+      this._frame = null;
+      const moving = this._stepCamera();
+      this._render(this._resize());
+      // Idle time between interactions is not a measure of frame rate.
+      if (now - this._previousFrame > 200) {
+        this._frames = 0;
+        this._lastFpsTime = now;
+        if (this._fps) {
+          this._fps = 0;
+          if (this.hasData) this._emitTelemetry();
+        }
+      }
+      this._previousFrame = now;
+      this._frames++;
+      if (now - this._lastFpsTime >= 600) {
+        this._fps = Math.round((this._frames * 1000) / (now - this._lastFpsTime));
+        this._frames = 0;
+        this._lastFpsTime = now;
+        if (this.hasData) this._emitTelemetry();
+      }
+      if (moving) this.requestRender();
+    });
   }
 
   _initPointerControls() {
-    let dragging = false;
+    this._dragging = false;
     let mode = 'orbit';
     let lastX = 0;
     let lastY = 0;
@@ -418,14 +445,15 @@ export class PoreRenderer3D {
 
     this.canvas.addEventListener('pointerdown', (e) => {
       this.canvas.setPointerCapture(e.pointerId);
-      dragging = true;
+      this._dragging = e.isPrimary;
+      if (!e.isPrimary) return;
       mode = e.button === 2 || e.shiftKey ? 'pan' : 'orbit';
       lastX = e.clientX;
       lastY = e.clientY;
     });
 
     this.canvas.addEventListener('pointermove', (e) => {
-      if (!dragging) return;
+      if (!this._dragging || !e.isPrimary) return;
       const dx = e.clientX - lastX;
       const dy = e.clientY - lastY;
       lastX = e.clientX;
@@ -454,7 +482,7 @@ export class PoreRenderer3D {
       this.requestRender();
     });
 
-    const endDrag = () => { dragging = false; };
+    const endDrag = () => { this._dragging = false; };
     this.canvas.addEventListener('pointerup', endDrag);
     this.canvas.addEventListener('pointercancel', endDrag);
 
@@ -509,18 +537,17 @@ export class PoreRenderer3D {
     if (this.canvas.width !== w || this.canvas.height !== h) {
       this.canvas.width = w;
       this.canvas.height = h;
-      this._needsRender = true;
     }
     return dpr;
   }
 
   _stepCamera() {
-    const k = 0.22;
+    const k = this._reducedMotion.matches || this._dragging ? 1 : 0.22;
     let moved = false;
     const lerp = (a, b) => {
       const diff = b - a;
       if (Math.abs(diff) > 0.0004) {
-        moved = true;
+        moved = k < 1;
         return a + diff * k;
       }
       return b;
@@ -537,13 +564,15 @@ export class PoreRenderer3D {
   _render(dpr) {
     const gl = this.gl;
     gl.viewport(0, 0, this.canvas.width, this.canvas.height);
-    gl.clearColor(0.031, 0.051, 0.086, 1.0);
+    gl.clearColor(0.047, 0.125, 0.192, 1.0);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
 
     if (!this.hasData) return;
 
     const aspect = this.canvas.width / Math.max(1, this.canvas.height);
-    const distance = this.cam.distance / Math.min(1, Math.max(0.5, aspect));
+    // Leave room above and below the specimen for the view controls.
+    const available = Math.max(0.55, 1 - 104 / this.canvas.clientHeight);
+    const distance = this.cam.distance / Math.min(available, Math.max(0.5, aspect));
     mat4Perspective(this.projMat, (42 * Math.PI) / 180, aspect, 0.05, 40.0);
 
     const cosP = Math.cos(this.cam.pitch);
@@ -686,26 +715,5 @@ export class PoreRenderer3D {
     if (buildMs !== null) parts.push(`mesh ${buildMs.toFixed(0)} ms`);
     if (this._fps > 0) parts.push(`${this._fps} fps`);
     this.onTelemetry(parts.join(' · '));
-  }
-
-  _startLoop() {
-    const tick = (now) => {
-      const dpr = this._resize();
-      const camMoving = this._stepCamera();
-
-      if (this._needsRender || camMoving) {
-        this._needsRender = false;
-        this._render(dpr);
-        this._frames++;
-        if (now - this._lastFpsTime >= 600) {
-          this._fps = Math.round((this._frames * 1000) / (now - this._lastFpsTime));
-          this._frames = 0;
-          this._lastFpsTime = now;
-          if (this.hasData) this._emitTelemetry();
-        }
-      }
-      requestAnimationFrame(tick);
-    };
-    requestAnimationFrame(tick);
   }
 }

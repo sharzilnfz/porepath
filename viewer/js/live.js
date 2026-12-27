@@ -95,12 +95,12 @@ export function createLiveController(ui, { onDatasetLoaded }) {
         : `<span class="bad-pill" title="${escHtml(entry.sha256)}">✗ Diff</span>`;
 
       tr.innerHTML = `
-        <td>${escHtml(entry.dataset)}</td>
-        <td class="mono">${escHtml(r.method)}</td>
-        <td class="mono">${escHtml(wd)}</td>
-        <td class="mono">${escHtml(fmtSeconds(r.seconds))}</td>
-        <td class="mono">${escHtml(retained)}</td>
-        <td class="mono">${shaBadge}</td>
+        <td data-label="Dataset">${escHtml(entry.dataset)}</td>
+        <td class="mono" data-label="Method">${escHtml(r.method)}</td>
+        <td class="mono" data-label="Workers / depth">${escHtml(wd)}</td>
+        <td class="mono" data-label="Time">${escHtml(fmtSeconds(r.seconds))}</td>
+        <td class="mono" data-label="Retained">${escHtml(retained)}</td>
+        <td class="mono" data-label="SHA-256">${shaBadge}</td>
         <td><button type="button" class="link-btn">View</button></td>
       `;
       tr.querySelector('button').addEventListener('click', async () => {
@@ -108,7 +108,7 @@ export function createLiveController(ui, { onDatasetLoaded }) {
         try {
           const ds = await fetchDatasetFromUrls(entry.result_url, entry.volume_url, 'live');
           if (onDatasetLoaded(ds)) {
-            ui.liveModal.hidden = true;
+            ui.liveModal.close();
           }
         } catch (err) {
           ui.liveStatusMsg.textContent = `Load error: ${err.message}`;
@@ -177,11 +177,11 @@ export function createLiveController(ui, { onDatasetLoaded }) {
   }
 
   function close() {
-    ui.liveModal.hidden = true;
+    ui.liveModal.close();
   }
 
   ui.btnLiveRun.addEventListener('click', () => {
-    ui.liveModal.hidden = false;
+    ui.liveModal.showModal();
   });
   ui.btnCloseLive.addEventListener('click', close);
   ui.liveModal.addEventListener('click', (e) => {

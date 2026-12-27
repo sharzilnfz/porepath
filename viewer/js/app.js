@@ -378,23 +378,23 @@ function applyDataset(dataset) {
   setStatus('ready', formatSourceLabel(dataset.sourceLabel));
 
   ui.datasetMeta.hidden = false;
-  ui.metaName.textContent = meta.name;
+  ui.metaName.textContent = ui.metaName.title = meta.name;
   ui.metaShape.textContent = `${Z}×${Y}×${X}`;
-  ui.metaMethod.textContent = meta.method;
+  ui.metaMethod.textContent = ui.metaMethod.title = meta.method;
   ui.metaWorkers.textContent = formatWorkerChip(meta);
 
-  ui.statPercolates.textContent = stats.percolates ? 'Percolating' : 'Non-Percolating';
+  ui.statPercolates.textContent = stats.percolates ? 'Percolates' : 'No spanning path';
   ui.statPercolates.classList.toggle('percolates', stats.percolates);
   ui.statPercolates.classList.toggle('no-percolation', !stats.percolates);
 
   ui.kpiPorosity.textContent = fmtPercent(stats.porosity);
-  ui.kpiForeground.textContent = `${fmtInt(meta.foreground)} pore vox`;
+  ui.kpiForeground.textContent = `${fmtInt(meta.foreground)} pore voxels`;
 
   ui.kpiSpanningShare.textContent = fmtPercent(stats.spanningOfPores);
-  ui.kpiSpanningCount.textContent = `${fmtInt(meta.spanning)} vox`;
+  ui.kpiSpanningCount.textContent = `${fmtInt(meta.spanning)} voxels`;
 
   ui.kpiIsolatedShare.textContent = fmtPercent(stats.isolatedOfPores);
-  ui.kpiIsolatedCount.textContent = `${fmtInt(stats.isolated)} vox`;
+  ui.kpiIsolatedCount.textContent = `${fmtInt(stats.isolated)} voxels`;
 
   ui.kpiSeconds.textContent = fmtSeconds(meta.seconds);
   ui.kpiThroughput.textContent = stats.voxelsPerSecond
@@ -429,6 +429,7 @@ function applyDataset(dataset) {
       Number.isFinite(meta.slabs) && meta.slabs > 1 && Number.isFinite(meta.depth) && meta.depth > 0;
     ui.btnToggleSlabs.disabled = !hasSlabs;
     ui.btnToggleSlabs.classList.toggle('active', hasSlabs);
+    ui.btnToggleSlabs.setAttribute('aria-pressed', String(hasSlabs));
     renderer.setShowSlabs(hasSlabs);
 
     if (prepared.stride > 1) {
@@ -614,6 +615,7 @@ function renderPresetBar() {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'preset-btn' + (preset.id === state.activePresetId ? ' active' : '');
+    btn.setAttribute('aria-pressed', String(preset.id === state.activePresetId));
     btn.textContent = preset.label;
     btn.title = preset.shape ? `${preset.label} (${preset.shape.join('×')})` : preset.label;
     btn.addEventListener('click', () => switchPreset(preset));
@@ -643,7 +645,17 @@ async function initPresets() {
   renderPresetBar();
 }
 
+function selectOption(button, selector) {
+  document.querySelectorAll(selector).forEach((option) => {
+    option.classList.toggle('active', option === button);
+    option.setAttribute('aria-pressed', String(option === button));
+  });
+}
+
 function initUI() {
+  document.querySelectorAll('[data-render-mode], [data-pore-filter], [data-axis], #hudRight button').forEach((button) => {
+    button.setAttribute('aria-pressed', String(button.classList.contains('active')));
+  });
   try {
     renderer = new PoreRenderer3D(ui.glCanvas, (text) => {
       ui.glTelemetry.textContent = text;
@@ -656,6 +668,7 @@ function initUI() {
   ui.btnDismissToast.addEventListener('click', hideToast);
   ui.btnReloadServer.addEventListener('click', loadFromServer);
   ui.btnEmptyRetry.addEventListener('click', loadFromServer);
+  el('btnLocalLoad').addEventListener('click', () => ui.localFileInput.click());
   ui.btnEmptyLoad.addEventListener('click', () => ui.localFileInput.click());
   ui.localFileInput.addEventListener('change', (e) => {
     handleLocalFiles(e.target.files);
@@ -682,8 +695,7 @@ function initUI() {
 
   document.querySelectorAll('[data-render-mode]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      document.querySelectorAll('[data-render-mode]').forEach((b) => b.classList.remove('active'));
-      btn.classList.add('active');
+      selectOption(btn, '[data-render-mode]');
       const mode = btn.dataset.renderMode;
       ui.pointSizeRow.hidden = mode !== 'points';
       ui.aoStrengthRow.hidden = mode !== 'surface';
@@ -697,8 +709,7 @@ function initUI() {
 
   document.querySelectorAll('[data-pore-filter]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      document.querySelectorAll('[data-pore-filter]').forEach((b) => b.classList.remove('active'));
-      btn.classList.add('active');
+      selectOption(btn, '[data-pore-filter]');
       const filter = btn.dataset.poreFilter;
       if (renderer) renderer.setPoreFilter(filter);
       sliceViewer.setFilter(filter);
@@ -713,22 +724,24 @@ function initUI() {
 
   ui.btnToggleBox.addEventListener('click', () => {
     const active = ui.btnToggleBox.classList.toggle('active');
+    ui.btnToggleBox.setAttribute('aria-pressed', String(active));
     if (renderer) renderer.setShowBox(active);
   });
   ui.btnToggleSlabs.addEventListener('click', () => {
     if (ui.btnToggleSlabs.disabled) return;
     const active = ui.btnToggleSlabs.classList.toggle('active');
+    ui.btnToggleSlabs.setAttribute('aria-pressed', String(active));
     if (renderer) renderer.setShowSlabs(active);
   });
   ui.btnToggleSlicePlane.addEventListener('click', () => {
     const active = ui.btnToggleSlicePlane.classList.toggle('active');
+    ui.btnToggleSlicePlane.setAttribute('aria-pressed', String(active));
     if (renderer) renderer.setShowSlicePlane(active);
   });
 
   document.querySelectorAll('[data-axis]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      document.querySelectorAll('[data-axis]').forEach((b) => b.classList.remove('active'));
-      btn.classList.add('active');
+      selectOption(btn, '[data-axis]');
       sliceViewer.setAxis(btn.dataset.axis);
       syncSliceUI();
     });
@@ -801,11 +814,11 @@ function initUI() {
   });
 
   window.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') {
-      benchmarksCtrl.close();
-      liveCtrl.close();
+    if (ui.benchmarksModal.open || ui.liveModal.open) {
+      if (ui.benchmarksModal.open && e.key.toLowerCase() === 'b') benchmarksCtrl.close();
       return;
     }
+    if (e.key === ' ' && e.target.closest('button')) return;
     if (e.target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName)) return;
     if (e.key === '1') renderer?.setCameraPreset('iso');
     else if (e.key === '2') renderer?.setCameraPreset('front');

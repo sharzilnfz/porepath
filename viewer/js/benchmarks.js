@@ -88,7 +88,12 @@ export function renderStorageSvg(host, benchmarks, scaleMode) {
     return;
   }
 
-  const volNames = {
+  const compact = host.clientWidth < 440;
+  const volNames = compact ? {
+    font: 'Fontainebleau',
+    berea: 'Berea crop',
+    fragmented: 'Fragmented',
+  } : {
     font: 'Fontainebleau (300×288²)',
     berea: 'Berea crop (128×724²)',
     fragmented: 'Fragmented (96³)',
@@ -137,11 +142,11 @@ export function renderStorageSvg(host, benchmarks, scaleMode) {
   const maxVal = Math.max(...posVals, 1);
   const minVal = Math.max(1024, Math.min(...posVals, 1024) * 0.5);
 
-  const W = 520;
-  const barStep = 13;
+  const W = compact ? 332 : 520;
+  const barStep = 15;
   const groupH = presentMethods.length * barStep + 14;
-  const padL = 148;
-  const padR = 96;
+  const padL = compact ? 90 : 148;
+  const padR = compact ? 66 : 96;
   const padT = 26;
   const H = padT + groups.length * groupH + 8;
   const plotW = W - padL - padR;
@@ -165,11 +170,11 @@ export function renderStorageSvg(host, benchmarks, scaleMode) {
   };
 
   let svg = `<svg viewBox="0 0 ${W} ${H}" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Retained label storage comparison">`;
-  let lx = padL;
+  let lx = compact ? 3 : padL;
   for (const m of presentMethods) {
     const lbl = shortLegend[m] || m;
     svg += `<rect x="${lx}" y="5" width="9" height="9" rx="2" fill="${METHOD_COLORS[m]}"/>`;
-    svg += `<text x="${lx + 12}" y="13" fill="#94a3b8" font-size="9.5" font-family="var(--font-sans)">${escHtml(lbl)}</text>`;
+    svg += `<text x="${lx + 12}" y="13" fill="#bed3e0" font-size="10.2" font-family="var(--font-sans)">${escHtml(lbl)}</text>`;
     lx += lbl.length * 6.2 + 24;
   }
 
@@ -178,7 +183,7 @@ export function renderStorageSvg(host, benchmarks, scaleMode) {
     const midY = gy + (presentMethods.length * barStep) / 2;
     svg += `<text x="${padL - 8}" y="${(midY - 3).toFixed(1)}" text-anchor="end" fill="#e6edf7" font-size="10.2" font-weight="600" font-family="var(--font-sans)">${escHtml(g.name)}</text>`;
     if (g.badgeText) {
-      svg += `<text x="${padL - 8}" y="${(midY + 11).toFixed(1)}" text-anchor="end" fill="${g.badgeColor}" font-size="9.5" font-weight="600" font-family="var(--font-mono)">${escHtml(g.badgeText)}</text>`;
+      svg += `<text x="${padL - 8}" y="${(midY + 11).toFixed(1)}" text-anchor="end" fill="${g.badgeColor}" font-size="10.2" font-weight="600" font-family="var(--font-mono)">${escHtml(g.badgeText)}</text>`;
     }
 
     presentMethods.forEach((m, mi) => {
@@ -194,7 +199,7 @@ export function renderStorageSvg(host, benchmarks, scaleMode) {
         const bw = mapX(val);
         const hi = m === 'blood-native' || m === 'adaptive';
         svg += `<rect x="${padL}" y="${by}" width="${bw.toFixed(1)}" height="9.5" rx="2" fill="${col}" fill-opacity="${hi ? '0.92' : '0.68'}"/>`;
-        svg += `<text x="${(padL + bw + 5).toFixed(1)}" y="${by + 8}" fill="#cbd5e1" font-size="9" font-family="var(--font-mono)">${escHtml(fmtBytes(val))}</text>`;
+        svg += `<text x="${(padL + bw + 5).toFixed(1)}" y="${by + 8}" fill="#cbd5e1" font-size="10" font-family="var(--font-mono)">${escHtml(fmtBytes(val))}</text>`;
       }
     });
   });
@@ -246,10 +251,10 @@ export function renderPerfSvg(host, caveatEl, benchmarks, datasetKey, metric) {
   }
 
   const maxVal = Math.max(...entries.map((e) => e.max), 1);
-  const W = 520;
+  const W = host.clientWidth < 440 ? 332 : 520;
   const rowH = Math.max(17, Math.min(24, Math.floor(206 / Math.max(1, entries.length))));
-  const padL = 122;
-  const padR = 88;
+  const padL = 115;
+  const padR = 65;
   const padT = 10;
   const H = Math.max(170, padT + entries.length * rowH + 14);
   const plotW = W - padL - padR;
@@ -264,7 +269,7 @@ export function renderPerfSvg(host, caveatEl, benchmarks, datasetKey, metric) {
     const cy = y + rowH * 0.48;
     const col = METHOD_COLORS[e.method] || '#94a3b8';
 
-    svg += `<text x="${padL - 7}" y="${cy + 3.5}" text-anchor="end" fill="#cbd5e1" font-size="9.8" font-family="var(--font-mono)">${escHtml(e.label)}</text>`;
+    svg += `<text x="${padL - 7}" y="${cy + 3.5}" text-anchor="end" fill="#cbd5e1" font-size="10.5" font-family="var(--font-mono)">${escHtml(e.label)}</text>`;
     svg += `<rect x="${padL}" y="${y + 2}" width="${bw.toFixed(1)}" height="${rowH - 6}" rx="2.5" fill="${col}" fill-opacity="0.8"/>`;
     svg += `<line x1="${xMin.toFixed(1)}" y1="${cy.toFixed(1)}" x2="${xMax.toFixed(1)}" y2="${cy.toFixed(1)}" stroke="#e6edf7" stroke-width="1.4" stroke-opacity="0.9"/>`;
     svg += `<line x1="${xMin.toFixed(1)}" y1="${(cy - 3).toFixed(1)}" x2="${xMin.toFixed(1)}" y2="${(cy + 3).toFixed(1)}" stroke="#e6edf7" stroke-width="1.2"/>`;
@@ -273,7 +278,7 @@ export function renderPerfSvg(host, caveatEl, benchmarks, datasetKey, metric) {
     const unit = metric === 'rss' ? 'MiB' : 'ms';
     const textVal = `${e.med.toFixed(e.med < 10 ? 1 : 0)} ${unit}`;
     const tx = Math.max(padL + bw, xMax) + 6;
-    svg += `<text x="${tx.toFixed(1)}" y="${cy + 3.5}" fill="#e6edf7" font-size="9.5" font-family="var(--font-mono)">${escHtml(textVal)}</text>`;
+    svg += `<text x="${tx.toFixed(1)}" y="${cy + 3.5}" fill="#e6edf7" font-size="10.2" font-family="var(--font-mono)">${escHtml(textVal)}</text>`;
   });
 
   svg += '</svg>';
@@ -298,9 +303,10 @@ export function renderScalingSvg(host, benchmarks) {
   const secondaryWeak = bloodWeak.length && selWeak.length ? selWeak : [];
   const primaryWeakLabel = bloodWeak.length ? 'blood-native' : 'selective';
 
-  const W = 520;
-  const H = 236;
-  let svg = `<svg viewBox="0 0 ${W} ${H}" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Strong and weak parallel scaling">`;
+  const stacked = host.clientWidth < 440;
+  const W = stacked ? 266 : 520;
+  const H = 222;
+  let svg = `<svg viewBox="0 0 ${W} ${stacked ? H * 2 : H}" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Strong and weak parallel scaling">`;
 
   // --- Left subplot: Strong Scaling (Speedup vs Workers) ---
   const lX = 36, lY = 30, lW = 204, lH = 158;
@@ -313,15 +319,15 @@ export function renderScalingSvg(host, benchmarks) {
 
   svg += `<text x="${lX}" y="14" fill="#e6edf7" font-size="10.2" font-weight="600" font-family="var(--font-sans)">Strong Scaling (${escHtml(primaryStrongLabel)})</text>`;
   svg += `<rect x="${lX}" y="19" width="8" height="7" rx="1.5" fill="#14b8a6"/>`;
-  svg += `<text x="${lX + 11}" y="25.5" fill="#94a3b8" font-size="8.5" font-family="var(--font-mono)">${escHtml(primaryStrongLabel)}</text>`;
+  svg += `<text x="${lX + 11}" y="25.5" fill="#bed3e0" font-size="8.5" font-family="var(--font-mono)">${escHtml(primaryStrongLabel)}</text>`;
   if (secondaryStrong.length) {
     svg += `<rect x="${lX + 92}" y="19" width="8" height="7" rx="1.5" fill="#38bdf8" fill-opacity="0.78"/>`;
-    svg += `<text x="${lX + 103}" y="25.5" fill="#94a3b8" font-size="8.5" font-family="var(--font-mono)">selective</text>`;
+    svg += `<text x="${lX + 103}" y="25.5" fill="#bed3e0" font-size="8.5" font-family="var(--font-mono)">selective</text>`;
   }
   for (let g = 1; g <= maxY; g++) {
     const gy = sy(g);
     svg += `<line x1="${lX}" y1="${gy.toFixed(1)}" x2="${lX + lW}" y2="${gy.toFixed(1)}" stroke="rgba(148,163,184,0.14)" stroke-width="1"/>`;
-    svg += `<text x="${lX - 6}" y="${(gy + 3).toFixed(1)}" text-anchor="end" fill="#64748b" font-size="9" font-family="var(--font-mono)">${g}×</text>`;
+    svg += `<text x="${lX - 6}" y="${(gy + 3).toFixed(1)}" text-anchor="end" fill="#b6ccd9" font-size="10" font-family="var(--font-mono)">${g}×</text>`;
   }
   svg += `<line x1="${lX}" y1="${lY + lH}" x2="${lX + lW}" y2="${lY + lH}" stroke="rgba(148,163,184,0.3)"/>`;
   svg += `<line x1="${lX}" y1="${lY}" x2="${lX}" y2="${lY + lH}" stroke="rgba(148,163,184,0.3)"/>`;
@@ -336,7 +342,7 @@ export function renderScalingSvg(host, benchmarks) {
   // Ideal linear line clipped to plot Y ceiling
   const idealEndW = Math.min(maxW, maxY);
   svg += `<line x1="${sx(1).toFixed(1)}" y1="${sy(1).toFixed(1)}" x2="${sx(idealEndW).toFixed(1)}" y2="${sy(idealEndW).toFixed(1)}" stroke="#64748b" stroke-dasharray="4 3" stroke-width="1.1"/>`;
-  svg += `<text x="${(sx(idealEndW) - 8).toFixed(1)}" y="${(sy(idealEndW) + 11).toFixed(1)}" text-anchor="end" fill="#64748b" font-size="8.5" font-family="var(--font-mono)">Ideal</text>`;
+  svg += `<text x="${(sx(idealEndW) - 8).toFixed(1)}" y="${(sy(idealEndW) + 11).toFixed(1)}" text-anchor="end" fill="#b6ccd9" font-size="8.5" font-family="var(--font-mono)">Ideal</text>`;
 
   // Secondary strong curve (selective) when both blood-native and selective exist
   if (secondaryStrong.length) {
@@ -355,7 +361,7 @@ export function renderScalingSvg(host, benchmarks) {
       const px = sx(p.w);
       const py = sy(p.speedup);
       svg += `<circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="3.6" fill="#14b8a6" stroke="#070c14" stroke-width="1.4"/>`;
-      svg += `<text x="${px.toFixed(1)}" y="${lY + lH + 14}" text-anchor="middle" fill="#94a3b8" font-size="9" font-family="var(--font-mono)">${p.w}w</text>`;
+      svg += `<text x="${px.toFixed(1)}" y="${lY + lH + 14}" text-anchor="middle" fill="#bed3e0" font-size="10" font-family="var(--font-mono)">${p.w}w</text>`;
     }
     // Annotate key points without overlap: 4w and maxW (or all if <= 3 points)
     const labelPts = primaryStrong.length <= 3
@@ -371,20 +377,21 @@ export function renderScalingSvg(host, benchmarks) {
       svg += `<text x="${(px + dx).toFixed(1)}" y="${(py + dy).toFixed(1)}" text-anchor="${anchor}" fill="#ccfbf1" font-size="8.8" font-family="var(--font-mono)">${p.speedup.toFixed(2)}× (${Math.round(p.med)}ms)</text>`;
     }
   }
-  svg += `<text x="${lX + lW / 2}" y="${H - 5}" text-anchor="middle" fill="#64748b" font-size="9" font-family="var(--font-sans)">CPU Workers</text>`;
+  svg += `<text x="${lX + lW / 2}" y="${H - 5}" text-anchor="middle" fill="#b6ccd9" font-size="10" font-family="var(--font-sans)">CPU Workers</text>`;
 
   // --- Right subplot: Weak Scaling (method-isolated medians) ---
-  const rX = 294, rY = 30, rW = 208, rH = 158;
+  const rX = stacked ? 36 : 294, rY = 30, rW = 208, rH = 158;
+  if (stacked) svg += `<g transform="translate(0 ${H})">`;
   svg += `<text x="${rX}" y="14" fill="#e6edf7" font-size="10.2" font-weight="600" font-family="var(--font-sans)">Weak Scaling (32×724² / w)</text>`;
   svg += `<line x1="${rX}" y1="${rY + rH}" x2="${rX + rW}" y2="${rY + rH}" stroke="rgba(148,163,184,0.3)"/>`;
   svg += `<line x1="${rX}" y1="${rY}" x2="${rX}" y2="${rY + rH}" stroke="rgba(148,163,184,0.3)"/>`;
 
   // Legend above weak plot
   svg += `<rect x="${rX}" y="19" width="8" height="7" rx="1.5" fill="#14b8a6"/>`;
-  svg += `<text x="${rX + 11}" y="25.5" fill="#94a3b8" font-size="8.5" font-family="var(--font-mono)">${escHtml(primaryWeakLabel)}</text>`;
+  svg += `<text x="${rX + 11}" y="25.5" fill="#bed3e0" font-size="8.5" font-family="var(--font-mono)">${escHtml(primaryWeakLabel)}</text>`;
   if (secondaryWeak.length) {
     svg += `<rect x="${rX + 92}" y="19" width="8" height="7" rx="1.5" fill="#38bdf8" fill-opacity="0.72"/>`;
-    svg += `<text x="${rX + 103}" y="25.5" fill="#94a3b8" font-size="8.5" font-family="var(--font-mono)">selective</text>`;
+    svg += `<text x="${rX + 103}" y="25.5" fill="#bed3e0" font-size="8.5" font-family="var(--font-mono)">selective</text>`;
   }
 
   if (primaryWeak.length) {
@@ -425,12 +432,13 @@ export function renderScalingSvg(host, benchmarks) {
         svg += `<text x="${sCx.toFixed(1)}" y="${(sby - 4).toFixed(1)}" text-anchor="middle" fill="#93c5fd" font-size="8.2" font-family="var(--font-mono)">${Math.round(sp.med)} ms</text>`;
       }
 
-      svg += `<text x="${gcx.toFixed(1)}" y="${rY + rH + 14}" text-anchor="middle" fill="#94a3b8" font-size="9" font-family="var(--font-mono)">${p.w}w</text>`;
+      svg += `<text x="${gcx.toFixed(1)}" y="${rY + rH + 14}" text-anchor="middle" fill="#bed3e0" font-size="10" font-family="var(--font-mono)">${p.w}w</text>`;
     });
 
     svg += `<text x="${rX + 5}" y="${rY + 11}" fill="#5eead4" font-size="8.4" font-family="var(--font-mono)">Ideal: ${Math.round(t1Primary)} ms</text>`;
   }
-  svg += `<text x="${rX + rW / 2}" y="${H - 5}" text-anchor="middle" fill="#64748b" font-size="9" font-family="var(--font-sans)">Scaled Slabs &amp; Workers</text>`;
+  svg += `<text x="${rX + rW / 2}" y="${H - 5}" text-anchor="middle" fill="#b6ccd9" font-size="10" font-family="var(--font-sans)">Scaled slabs and workers</text>`;
+  if (stacked) svg += '</g>';
 
   svg += '</svg>';
   host.innerHTML = svg;
@@ -499,7 +507,7 @@ export function renderExactnessPanel(badgeEl, bodyEl, benchmarks) {
     <div class="headline-pills">
       <div class="headline-pill">
         <span class="hp-val mono">${escHtml(compRatio)}</span>
-        <span class="hp-lbl">Smaller than LZ4 (Font.)</span>
+        <span class="hp-lbl">${escHtml(primaryFont)} vs LZ4</span>
       </div>
       <div class="headline-pill">
         <span class="hp-val mono">${escHtml(speedup)}</span>
@@ -507,13 +515,13 @@ export function renderExactnessPanel(badgeEl, bodyEl, benchmarks) {
       </div>
       <div class="headline-pill">
         <span class="hp-val mono">${verifiedRows}/${totalRows}</span>
-        <span class="hp-lbl">Exact SHA-256 Matches</span>
+        <span class="hp-lbl">SHA-256 matches</span>
       </div>
     </div>
     <table class="data-table">
       <thead>
         <tr>
-          <th>Benchmark Suite</th>
+          <th>Benchmark suite</th>
           <th>Verified</th>
           <th>Reference SHA-256</th>
         </tr>
@@ -544,16 +552,21 @@ export function createBenchmarksController(ui) {
     if (!available.includes(perfDataset) && available.length) {
       perfDataset = available[0];
     }
-    const shortLabels = { font: 'Font.', berea: 'Berea', fragmented: 'Frag.' };
+    const shortLabels = { font: 'Fontainebleau', berea: 'Berea', fragmented: 'Fragmented' };
     ui.perfDatasetTabs.innerHTML = '';
     for (const k of available) {
       const b = document.createElement('button');
       b.type = 'button';
       b.className = 'seg-btn' + (k === perfDataset ? ' active' : '');
+      b.setAttribute('aria-pressed', String(k === perfDataset));
       b.textContent = shortLabels[k] || k;
       b.addEventListener('click', () => {
         perfDataset = k;
-        render();
+        for (const button of ui.perfDatasetTabs.children) {
+          button.classList.toggle('active', button === b);
+          button.setAttribute('aria-pressed', String(button === b));
+        }
+        renderPerfSvg(ui.svgPerf, ui.perfCaveat, benchmarks, perfDataset, perfMetric);
       });
       ui.perfDatasetTabs.appendChild(b);
     }
@@ -564,20 +577,32 @@ export function createBenchmarksController(ui) {
     renderExactnessPanel(ui.benchVerifiedBadge, ui.benchExactnessBody, benchmarks);
   }
 
+  // Only rebuild when crossing the threshold for stacked charts.
+  let compact;
+  new ResizeObserver(([entry]) => {
+    const width = entry.contentRect.width;
+    if (!width || !benchmarks || compact === (width < 440)) return;
+    compact = width < 440;
+    renderStorageSvg(ui.svgStorage, benchmarks, storageScale);
+    renderPerfSvg(ui.svgPerf, ui.perfCaveat, benchmarks, perfDataset, perfMetric);
+    renderScalingSvg(ui.svgScaling, benchmarks);
+  }).observe(ui.svgStorage);
+
   async function open() {
-    ui.benchmarksModal.hidden = false;
+    ui.benchmarksModal.showModal();
     if (!benchmarks) {
       benchmarks = await fetchBenchmarks();
     }
+    compact = ui.svgStorage.clientWidth < 440;
     render();
   }
 
   function close() {
-    ui.benchmarksModal.hidden = true;
+    ui.benchmarksModal.close();
   }
 
   function toggle() {
-    if (ui.benchmarksModal.hidden) open();
+    if (!ui.benchmarksModal.open) open();
     else close();
   }
 
@@ -594,7 +619,7 @@ export function createBenchmarksController(ui) {
         .forEach((b) => b.classList.remove('active'));
       btn.classList.add('active');
       storageScale = btn.dataset.storageScale;
-      render();
+      if (benchmarks) renderStorageSvg(ui.svgStorage, benchmarks, storageScale);
     });
   });
 
@@ -605,7 +630,7 @@ export function createBenchmarksController(ui) {
         .forEach((b) => b.classList.remove('active'));
       btn.classList.add('active');
       perfMetric = btn.dataset.perfMetric;
-      render();
+      if (benchmarks) renderPerfSvg(ui.svgPerf, ui.perfCaveat, benchmarks, perfDataset, perfMetric);
     });
   });
 

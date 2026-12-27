@@ -103,11 +103,11 @@ export const SURFACE_FS = `
 
     // Palette: Spanning = crisp scientific teal, Isolated = warm amber
     vec3 baseColor = vClass >= 1.5
-      ? vec3(0.13, 0.78, 0.72)
-      : vec3(0.92, 0.56, 0.12);
+      ? vec3(0.16, 0.92, 0.87)
+      : vec3(1.00, 0.68, 0.25);
 
     float ao = mix(1.0, vAO, uAoStrength);
-    float light = 0.28 + 0.62 * keyDiff + 0.22 * fillDiff + 0.14 * rimDiff;
+    float light = 0.28 + 0.86 * keyDiff + 0.33 * fillDiff + 0.22 * rimDiff;
     vec3 color = baseColor * light * ao + vec3(0.75, 0.96, 0.94) * spec * (vClass >= 1.5 ? 0.22 : 0.12);
 
     if (!gl_FrontFacing) {
